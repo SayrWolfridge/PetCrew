@@ -2476,14 +2476,14 @@ mod tests {
         fs::create_dir_all(&codex).unwrap();
         fs::create_dir_all(&nested).unwrap();
         let db = codex.join("logs_2.sqlite");
-        let setup = Connection::open(&db).unwrap();
-        setup.execute_batch("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, level TEXT, target TEXT, feedback_log_body TEXT, process_uuid TEXT);").unwrap();
-        drop(setup);
+        // Keep one WAL writer open while the watcher takes read-only snapshots.
+        let writer = Connection::open(&db).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        writer.execute_batch("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, ts_nanos INTEGER, level TEXT, target TEXT, feedback_log_body TEXT, process_uuid TEXT);").unwrap();
         let handle = RequestTraceHandle::spawn(&codex, &logs, &out)
             .expect("watcher should start after lock and registrations");
         let now = Utc::now();
         let id = "getAuthStatus:01234567-89ab-4cde-8fab-0123456789ab";
-        let writer = Connection::open(&db).unwrap();
         writer.execute("INSERT INTO logs VALUES(1,?1,?2,'TRACE','codex_app_server::message_processor',?3,'pid:42:01234567-89ab-4cde-8fab-0123456789ab')",rusqlite::params![now.timestamp(),now.timestamp_subsec_nanos(),format!("app-server request: getAuthStatus connection_id=ConnectionId(0) request_id=String(\"{id}\")")]).unwrap();
         let desktop =
             nested.join("codex-desktop-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-10-t0-i1-000008-3.log");
@@ -2491,7 +2491,11 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let journal = out.join("codex-request-trace.jsonl");
         while std::time::Instant::now() < deadline
-            && !fs::read_to_string(&journal).is_ok_and(|s| s.contains("\"kind\":\"response\""))
+            && !fs::read_to_string(&journal).is_ok_and(|s| {
+                s.ends_with('\n')
+                    && s.contains("\"kind\":\"request\"")
+                    && s.contains("\"kind\":\"response\"")
+            })
         {
             thread::sleep(Duration::from_millis(20));
         }
@@ -2508,7 +2512,7 @@ mod tests {
         assert!(journal_text.contains("\"kind\":\"request\""));
         assert!(journal_text.contains("\"kind\":\"response\""));
         assert!(projection.pending.is_empty());
-        assert!(!projection.gap);
+        assert!(!projection.gap, "unexpected gap in fixture: {journal_text}");
         assert_eq!(bytes_before, fs::read(&db).unwrap());
         thread::sleep(Duration::from_millis(200));
         let quiet = fs::read_to_string(&journal).unwrap();
