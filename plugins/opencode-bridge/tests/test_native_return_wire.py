@@ -338,16 +338,20 @@ class NativeWire(unittest.TestCase):
             entered.set(); release.wait(2); return "handled"
         def record_log(event, **fields):
             records.append((event, fields)); logged.set()
+        # Keep the real worker and queue, but make both intervals deterministic.
+        clock = SimpleNamespace(now=1.0)
+        clock.monotonic = lambda: clock.now
         def fail_anchor(*_args, **_kwargs):
+            clock.now += .007
             raise NativeAnchorGap("native_anchor_turn")
         dispatcher = stream._CompletionDispatcher(handler=blocked, max_workers=1)
         try:
             dispatcher.submit({"cursor": None})
             self.assertTrue(entered.wait(1))
-            with patch.object(stream, "_append_log", side_effect=record_log):
+            with patch.object(stream, "_append_log", side_effect=record_log), patch.object(stream, "time", clock):
                 dispatcher.submit_native(self.envelope, self.consumer,
                     ("http://127.0.0.1:9", "secret"), anchor_reader=fail_anchor)
-                time.sleep(.03)
+                clock.now += .030
                 release.set()
                 self.assertTrue(logged.wait(2))
         finally:
@@ -357,10 +361,8 @@ class NativeWire(unittest.TestCase):
         self.assertEqual("native_capability_gap", event)
         self.assertEqual("native_anchor_turn", fields["reason"])
         self.assertEqual(self.envelope["start_id"], fields["start_id"])
-        self.assertGreaterEqual(fields["queue_delay_ms"], 20)
-        self.assertLessEqual(fields["queue_delay_ms"], 60000)
-        self.assertGreaterEqual(fields["elapsed_ms"], fields["queue_delay_ms"])
-        self.assertLessEqual(fields["elapsed_ms"], 60000)
+        self.assertEqual(fields["queue_delay_ms"], 30)
+        self.assertEqual(fields["elapsed_ms"], 37)
 
     def test_crash_after_core_ack_before_binding_promotes_exact_stage(self):
         original=relay._native_durable_write
