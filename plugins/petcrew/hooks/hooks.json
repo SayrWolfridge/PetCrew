@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -19,7 +19,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -32,7 +32,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -43,7 +43,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -56,7 +56,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -68,7 +68,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -80,7 +80,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -92,7 +92,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]
@@ -104,7 +104,7 @@
           {
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
-            "commandWindows": "python \"%PLUGIN_ROOT%\\scripts\\petcrew_bridge.py\" hook",
+            "commandWindows": "python \"${PLUGIN_ROOT}/scripts/petcrew_bridge.py\" hook",
             "timeout": 3
           }
         ]

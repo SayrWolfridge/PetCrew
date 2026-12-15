@@ -1,18 +1,16 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-from codex_reader_server import create_codex_reader_server
+from relay_runtime_factory import create_runtime_reader, create_native_anchor_reader
 from opencode_relay import run_relay_forever
+from opencode_launch import configure_launch, registered_child_password, service_registration_path, standalone_v2_path
 
 
 SERVER_HOST = "127.0.0.1"
@@ -34,6 +32,9 @@ def _read_shared_password() -> str:
 
 
 def _find_opencode() -> str:
+    standalone = standalone_v2_path()
+    if standalone is not None:
+        return str(standalone)
     command = shutil.which("opencode")
     if command:
         command_path = Path(command)
@@ -77,40 +78,44 @@ def _bridge_inline_config(existing: str | None) -> str:
     return json.dumps(config, ensure_ascii=True, separators=(",", ":"))
 
 
-def _opencode_server_healthy(password: str, timeout: float = 0.8) -> bool:
-    raw = f"opencode:{password}".encode("utf-8")
-    authorization = "Basic " + base64.b64encode(raw).decode("ascii")
-    request = urllib.request.Request(
-        f"http://{SERVER_HOST}:{SERVER_PORT}/global/health",
-        headers={"Authorization": authorization},
-    )
+def _opencode_server_healthy(password: str) -> bool:
+    import opencode_bridge as bridge
+
+    # A registered V2 service owns a separate credential.
+    resolve = bridge.EXTERNAL_NATIVE_PASSWORD
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            if response.status != 200:
-                return False
-            payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, ValueError, urllib.error.URLError):
+        secret = resolve() if resolve is not None else password
+        if not secret:
+            return False
+        result = bridge._health(secret, timeout=0.8)
+    except Exception:
         return False
-    return (
-        isinstance(payload, dict)
-        and payload.get("healthy") is True
-        and isinstance(payload.get("version"), str)
-        and bool(payload["version"])
-    )
+    return (isinstance(result, dict) and result.get("healthy") is True
+            and (result.get("api_major") == 2 or
+                 (isinstance(result.get("version"), str) and bool(result["version"]))))
 
 
 def main() -> int:
     password = _read_shared_password()
+    os.environ["OPENCODE_BRIDGE_EXTERNAL_URL"] = f"http://{SERVER_HOST}:{SERVER_PORT}"
+    import opencode_bridge
+
     environment = os.environ.copy()
-    environment["OPENCODE_SERVER_PASSWORD"] = password
     environment["OPENCODE_CONFIG_CONTENT"] = _bridge_inline_config(
         environment.get("OPENCODE_CONFIG_CONTENT")
     )
+    command = configure_launch(_find_opencode(), SERVER_HOST, SERVER_PORT,
+                               environment, password, register=True)
+    registered = "--service" in command
+    process = None
+    if registered:
+        registration = service_registration_path(environment)
+        opencode_bridge.EXTERNAL_NATIVE_PASSWORD = (
+            lambda: registered_child_password(registration, process, SERVER_PORT)
+        )
     stop_event = threading.Event()
-    reader_server = create_codex_reader_server(
-        password,
-        lambda: _opencode_server_healthy(password),
-    )
+    reader_server = create_runtime_reader(password, opencode_bridge.handle_rpc)
+    reader_server.opencode_health_probe = lambda: _opencode_server_healthy(password)
     reader_thread = threading.Thread(
         target=reader_server.serve_forever,
         kwargs={"poll_interval": 0.5},
@@ -118,9 +123,11 @@ def main() -> int:
         daemon=True,
     )
     reader_thread.start()
+    relay_options = {"native_anchor_reader": create_native_anchor_reader()}
     relay_thread = threading.Thread(
         target=run_relay_forever,
         args=(stop_event,),
+        kwargs=relay_options,
         name="petcrew-relay",
         daemon=True,
     )
@@ -129,25 +136,25 @@ def main() -> int:
         log_path = _server_log_path()
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8", buffering=1) as log_stream:
-            process = subprocess.run(
-                [
-                    _find_opencode(),
-                    "serve",
-                    "--hostname",
-                    SERVER_HOST,
-                    "--port",
-                    SERVER_PORT,
-                ],
+            options = dict(
                 cwd=str(Path.home()),
                 env=environment,
                 stdin=subprocess.DEVNULL,
                 stdout=log_stream,
                 stderr=subprocess.STDOUT,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
             )
-        return process.returncode
+            if registered:
+                process = subprocess.Popen(command, **options)
+                return process.wait()
+            return subprocess.run(command, check=False, **options).returncode
     finally:
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                print("registered_opencode_child_shutdown_unconfirmed", file=sys.stderr)
         stop_event.set()
         relay_thread.join(timeout=2)
         reader_server.shutdown()

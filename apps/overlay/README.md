@@ -1,19 +1,14 @@
-# PetCrew overlay
+# PetCrew Monitor
 
-Windows overlay built with React, TypeScript, Vite, and a Tauri 2 shell. It supports both deterministic fixtures and an authenticated local event hub.
+The browser demo uses [ten synthetic agents](../../tests/fixtures/demo-team.json).
+Run `npm ci` and `npm run dev` here. Use `npm test` and `npm run build` for the
+UI checks. The native application uses Core and the Windows integrations.
 
-## Commands
+- [React views](src/App.tsx) show team activity, account status and registered checks.
+- [Core](src-tauri/src/hub.rs) retains event state and serves authenticated snapshots.
+- [Project summaries](src-tauri/src/project_overview.rs) correlate work and receipts.
+- [Account collectors](accounts-backend/) run separately from the browser demo.
+- [Bridge/Relay](../../plugins/opencode-bridge/) handles delegation and returns.
 
-```powershell
-npm install
-npm test
-npm run build
-npm run tauri:dev
-npm run tauri:build
-```
-
-The web simulator reads only `../../tests/fixtures/demo-team.json`. The native `Local hub` mode binds to a dynamic loopback port, validates authenticated events, and streams normalized snapshots into the same UI. Its bundled ten-agent generator identifies itself as `simulator`, not Codex.
-
-No provider hook is installed and no live Codex or OpenCode state is read or modified.
-
-Rust is required only for `tauri:dev` and `tauri:build`.
+See [build and installation](../../docs/INSTALLATION.md) before using Tauri.
+The source distribution contains no account settings, scheduled checks or live agents.

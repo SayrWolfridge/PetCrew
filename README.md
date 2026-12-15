@@ -1,11 +1,36 @@
 # PetCrew
 
-PetCrew is a local Windows companion that shows what a team of Codex and
-OpenCode agents is doing, which agents need attention, and which results are
-still unread. It keeps prompts, tool payloads, transcripts, credentials, and
-environment variables outside the UI and persisted state.
+PetCrew объединяет работу агентов Codex и OpenCode в Windows.
+[Монитор](apps/overlay/) показывает, кто занят, кому нужен ответ и какие результаты
+ещё не просмотрены. [Bridge и Relay](plugins/opencode-bridge/) передают поручение
+и связывают результат с исходным чатом.
 
-![PetCrew simulator with ten agents](docs/assets/simulator-preview.png)
+**Пример.** Из чата Codex можно поручить агенту OpenCode проверку расчёта.
+Пока тот работает, в Мониторе виден его статус. Когда проверка закончится, Relay
+сохранит ссылку на точный результат. Для подключённого чата с настроенной
+очередью Desktop он отправит уведомление туда же. Если автоматическая доставка
+недоступна, результат можно забрать вручную.
+
+[Как попробовать на тестовых данных](#demo) · [Что изменилось в декабре](CHANGELOG.md) · [Руководство](docs/USER_GUIDE.md)
+
+<a id="demo"></a>
+## Демонстрация без подключения к агентам
+
+В Windows с Node.js 24 выполните из корня репозитория
+
+```powershell
+cd apps/overlay
+npm ci
+npm run dev
+```
+
+Откройте локальный адрес Vite. В разделе «Команда» выберите «ждут» и «готовы».
+В браузере работают карточки из [тестового набора](tests/fixtures/demo-team.json).
+Для передачи реального поручения нужны отдельно настроенные Core, адаптеры и Bridge.
+
+![Earlier simulator preview with ten agents](docs/assets/simulator-preview.png)
+
+*Earlier simulator layout. The current build also includes Accounts and Background checks.*
 
 ## What is implemented
 
@@ -16,16 +41,17 @@ environment variables outside the UI and persisted state.
 - an inert repository-local Codex plugin with sanitized lifecycle hooks and an
   optional semantic status reporter;
 - a dependency-free OpenCode adapter with deterministic terminal receipts;
-- an offline Bridge/Relay source candidate for delegated OpenCode and Codex
+- an independent Bridge/Relay module for delegated OpenCode and Codex
   task submission, durable completion handling, and exact return routing;
 - one provider-neutral event protocol and JSON Schema;
 - loopback-only authenticated transport with a per-install secret;
 - fixture-driven UI, Rust, Python, and Node test suites.
 
-The Monitor and Core observe activity; they do not approve tools, answer
-questions or submit prompts. The separately activated Bridge can submit explicitly
-delegated work through provider interfaces. Neither component bypasses provider
-security boundaries.
+Core keeps local state. Monitor displays it and offers explicit actions such
+as opening a task, acknowledging cards and managing existing background checks.
+Account tools require local configuration and can contact the selected provider.
+The Bridge submits authorized work. The Relay keeps delivery state independently
+of the Monitor window. See [data boundaries](docs/SECURITY.md) before activation.
 
 ## Repository map
 
@@ -33,7 +59,7 @@ security boundaries.
 apps/overlay/       React Monitor and Tauri/Rust Core
 adapters/opencode/  dependency-free OpenCode adapter
 plugins/petcrew/    distributable Codex plugin source
-plugins/opencode-bridge/  independently installed Bridge/Relay source candidate
+plugins/opencode-bridge/  independent Bridge/Relay module
 shared/schemas/     provider-neutral event contract
 tests/fixtures/     deterministic cross-component fixtures
 docs/               product, architecture, protocol, and security truth
@@ -119,13 +145,16 @@ configuration, register scheduled tasks, or start background services. See
 
 ## Status
 
-The recovered source baseline has UI, Rust, Codex plugin, OpenCode adapter, and
-Bridge/Relay test suites, plus TypeScript and Vite production builds. The
-Bridge/Relay directory is a source candidate; repository changes do not update
-its separately installed cache or services. One native Codex canary proved a
-foreground send and exact reply, but did not prove autonomous background Relay
-delivery. Live installation acceptance is tracked separately from source
-correctness.
+Public source snapshot of 15 December 2026. Monitor 0.1.0 is based on the
+3 December installation. Bridge/Relay 0.1.1+codex.20261020175500 includes
+the 15 December notice update. The manifest versions are unchanged upstream,
+so use the Git revision to identify this snapshot.
+
+Service registration, private connectors, queue allowlists, account profiles,
+provider credentials, runtime data and binaries are outside this repository.
+The [Bridge guide](plugins/opencode-bridge/README.md) explains the delivery
+contract and the opt-in provider fallback. See the [source notes](CHANGELOG.md)
+for differences from the local deployment.
 
 ## License
 
@@ -133,4 +162,4 @@ PetCrew source is licensed under MIT. Third-party dependencies and tools keep
 their own licenses. See [LICENSE](LICENSE), [Licensing](docs/LICENSING.md), and
 [Third-party notices](THIRD_PARTY_NOTICES.md).
 
-See [baseline status](BASELINE_STATUS.md) for the recovered source scope and release limits.
+The [September baseline](BASELINE_STATUS.md) is archived for context.

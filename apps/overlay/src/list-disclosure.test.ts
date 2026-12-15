@@ -40,12 +40,12 @@ describe("list disclosure persistence", () => {
 
   it("round-trips the versioned minimal storage shape", () => {
     const state = toggleCardDisclosure(
-      toggleProjectDisclosure(emptyListDisclosure(), "Sayr"),
+      toggleProjectDisclosure(emptyListDisclosure(), "Remote"),
       agent,
     );
     const restored = parseListDisclosure(serializeListDisclosure(state));
 
-    expect([...restored.collapsedProjects]).toEqual(["Sayr"]);
+    expect([...restored.collapsedProjects]).toEqual(["Remote"]);
     expect([...restored.expandedCards]).toEqual([agent.key]);
   });
 

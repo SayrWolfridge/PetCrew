@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from codex_app_reader import capture_thread_anchor
+from codex_native_anchor import NativeAnchorGap
 
 _OS_LOCKING = None
 if os.name == "nt":
@@ -431,8 +432,251 @@ def _read_binding_diagnostic(
 
 
 def _read_binding(opaque_session_id: str) -> dict[str, Any] | None:
+    _recover_native_stage(opaque_session_id)
     binding, _state, _error = _read_binding_diagnostic(opaque_session_id)
     return binding
+
+
+_NATIVE_KEYS = ("start_id", "attempt_id", "proof_id", "core_epoch", "consumer_lease_id",
+                "child_thread_id", "parent_thread_id", "root_session_id", "child_turn_id", "request_nonce")
+_NATIVE_ENROLLMENT_READ_TIMEOUT = .25
+_NATIVE_ACK_PROOF_READ_TIMEOUT = 1.0
+_NATIVE_ANCHOR_GAP_REASONS = {
+    "native_anchor_identity", "native_anchor_deadline", "native_anchor_store",
+    "native_anchor_producer", "native_anchor_rollout", "native_anchor_metadata",
+    "native_anchor_projection", "native_anchor_turn", "native_anchor_item_limit",
+    "native_anchor_item", "native_anchor_store_location",
+}
+
+
+class NativeCapabilityGap(RuntimeError):
+    pass
+
+
+def _native_stage_path(opaque: str) -> Path:
+    return binding_dir() / ("native-stage-" + opaque.split(":", 1)[1] + ".json")
+
+
+def _binding_fingerprint(binding: dict | None) -> str:
+    return hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _native_durable_write(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as output:
+            json.dump(payload, output, ensure_ascii=False, separators=(",", ":"))
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _native_core_read(start_id: str, *, timeout: float = _NATIVE_ENROLLMENT_READ_TIMEOUT) -> dict | None:
+    from opencode_relay import _native_http
+    try:
+        return _native_http("/v1/codex/native-start/" + start_id, timeout=timeout)
+    except Exception:
+        return None
+
+
+def _native_ack_matches(binding: dict, ack: Any) -> bool:
+    expected = binding.get("native_proposal")
+    if not isinstance(expected, dict) or not isinstance(ack, dict):
+        return False
+    admitted, prepared = _parse_time(ack.get("admitted_at")), _parse_time(binding.get("bound_at"))
+    deadline = _parse_time(binding.get("native_deadline"))
+    verified = _parse_time(ack.get("verified_at"))
+    return (ack.get("schema_version") == 1 and ack.get("status") == "acknowledged"
+            and isinstance(ack.get("ack_id"), str) and TOKEN_PATTERN.fullmatch(ack["ack_id"]) is not None
+            and all(ack.get(k) == expected.get(k) for k in (*_NATIVE_KEYS, "binding_id", "prepared_at", "after_cursor", "baseline_digest"))
+            and prepared is not None and admitted is not None and deadline is not None
+            and verified is not None and verified <= prepared <= admitted < deadline
+            and ack.get("lease_expires_at") == binding.get("native_deadline")
+            and ack["binding_id"] == binding["binding_id"]
+            and ack["child_thread_id"] == binding["target_codex_thread_id"]
+            and ack["parent_thread_id"] == binding["source_codex_thread_id"]
+            and ack["child_turn_id"] == binding.get("expected_child_turn_id")
+            and ack["after_cursor"] <= binding["after_cursor"]
+            and ack["baseline_digest"] == _binding_fingerprint(binding.get("native_baseline_anchor")))
+
+
+def native_proof_valid(binding: dict, record: dict | None = None, *, readback=None) -> bool:
+    if binding.get("return_origin") != "native_start":
+        return True
+    if binding.get("native_ack_state") != "acknowledged" or not _native_ack_matches(binding, binding.get("native_ack")):
+        return False
+    if record is not None and record.get("agent_id") != "turn:" + hashlib.sha256(binding["expected_child_turn_id"].encode()).hexdigest():
+        return False
+    if readback is None:
+        proof = _native_core_read(binding["native_proposal"]["start_id"],
+                                  timeout=_NATIVE_ACK_PROOF_READ_TIMEOUT)
+    else:
+        proof = readback(binding["native_proposal"]["start_id"])
+    return _native_ack_matches(binding, proof) and proof == binding["native_ack"]
+
+
+def _recover_native_stage(opaque: str, *, readback=None) -> None:
+    if not isinstance(opaque, str) or OPAQUE_SESSION_PATTERN.fullmatch(opaque) is None:
+        return
+    path = _native_stage_path(opaque)
+    if not path.is_file():
+        return
+    with _binding_lock_for_opaque(opaque):
+        try:
+            staged = json.loads(path.read_text(encoding="utf-8"))
+            if staged.get("reason") in {"expired", "cancelled", "rejected"}:
+                return
+            binding = _validate_binding(staged.get("binding"), opaque)
+            if (binding is None or binding.get("return_origin") != "native_start"
+                    or binding.get("native_ack_state") not in {"pending", "acknowledged"}):
+                return
+            previous, _, _ = _read_binding_diagnostic(opaque)
+            if previous and previous["binding_id"] == binding["binding_id"]:
+                return
+            if _binding_fingerprint(previous) != staged.get("previous_fingerprint"):
+                return
+            ack = (readback or _native_core_read)(binding["native_proposal"]["start_id"])
+            if (not _native_ack_matches(binding, ack)
+                    or (binding["native_ack_state"] == "acknowledged" and ack != binding.get("native_ack"))):
+                return
+            binding["native_ack_state"] = "acknowledged"
+            binding["native_ack"] = ack
+            binding["native_observed_at"] = datetime.now(timezone.utc).isoformat()
+            staged["binding"] = binding
+            staged.pop("reason", None)
+            # A pending proposal grants zero authority by itself. Exact Core readback
+            # supplies the timely, published durable commit witness after a crash.
+            _native_durable_write(path, staged)
+            _native_durable_write(_binding_path_for_opaque(opaque), binding)
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+
+
+def enroll_native(envelope: dict, consumer: dict, *, ack_sender, readback=None, anchor_reader=None, now=None,
+                  gap_reporter=None) -> dict | None:
+    """One stream-owned durable preparation/ack; stage preserves the accepted owner."""
+    now = now or (lambda: datetime.now(timezone.utc))
+    def reject(reason: str) -> None:
+        if gap_reporter is not None:
+            try:
+                gap_reporter(reason)
+            except Exception:
+                pass
+    if (not isinstance(envelope, dict) or envelope.get("schema_version") != 1
+            or envelope.get("capability") != "codex_native_start_v1"
+            or envelope.get("consumer_lease_id") != consumer.get("consumer_lease_id")
+            or envelope.get("core_epoch") != consumer.get("core_epoch")):
+        reject("native_start_consumer_mismatch")
+        return None
+    try:
+        target = _canonical_thread_id(envelope.get("child_thread_id"), "child")
+        source = _canonical_thread_id(envelope.get("parent_thread_id"), "parent")
+        root = _canonical_thread_id(envelope.get("root_session_id"), "root")
+        turn = envelope.get("child_turn_id")
+        if target == source or target == root or not _valid_turn_id(turn) or turn is None:
+            reject("native_start_identity_invalid")
+            return None
+        if envelope.get("child_session") != _opaque_thread_id(target) or envelope.get("parent_session") != _opaque_thread_id(source):
+            reject("native_start_session_mismatch")
+            return None
+        key = hashlib.sha256(f"native-start\0{target}\0{turn}".encode()).hexdigest()
+        if envelope.get("start_id") != key:
+            reject("native_start_id_mismatch")
+            return None
+        for field, pattern in (("attempt_id", BINDING_ID_PATTERN), ("request_nonce", BINDING_ID_PATTERN),
+                               ("proof_id", TOKEN_PATTERN), ("core_epoch", BINDING_ID_PATTERN), ("consumer_lease_id", BINDING_ID_PATTERN)):
+            if not isinstance(envelope.get(field), str) or pattern.fullmatch(envelope[field]) is None:
+                reject("native_start_metadata_invalid")
+                return None
+        deadline = _parse_time(envelope.get("lease_expires_at"))
+        verified = _parse_time(envelope.get("verified_at"))
+        cursor = envelope.get("after_cursor")
+        if deadline is None or verified is None or deadline <= now() or verified > now() or type(cursor) is not int or cursor < 0:
+            reject("native_start_deadline_or_cursor_invalid")
+            return None
+        workspace = Path(envelope.get("workspace", "")).resolve(strict=True)
+        if not workspace.is_dir():
+            reject("native_start_workspace_invalid")
+            return None
+        opaque = _opaque_thread_id(target)
+        with _binding_lock_for_opaque(opaque):
+            previous, _, _ = _read_binding_diagnostic(opaque)
+            if previous is not None and (previous["source_codex_thread_id"] != source
+                    or Path(previous["workspace"]).resolve() != workspace):
+                reject("native_start_existing_binding_conflict")
+                return None
+            if previous is not None and previous.get("return_origin") == "native_start" and previous.get("native_proposal", {}).get("start_id") == key:
+                try:
+                    proof_is_current = native_proof_valid(previous, readback=readback)
+                except (ValueError, OSError, TypeError, KeyError, RuntimeError):
+                    proof_is_current = False
+                if proof_is_current:
+                    return previous.get("native_ack")
+                reject("native_start_existing_proof_unavailable")
+                return None
+            if deadline <= now():
+                reject("native_start_expired_before_anchor")
+                return None
+            if anchor_reader is None:
+                raise NativeCapabilityGap("native_baseline_unavailable")
+            else:
+                try:
+                    anchor = anchor_reader(target, expected_turn_id=turn, deadline_utc=deadline)
+                except NativeAnchorGap as error:
+                    reason = str(error)
+                    safe_reason = reason if reason in _NATIVE_ANCHOR_GAP_REASONS else "native_anchor_unavailable"
+                    raise NativeCapabilityGap(safe_reason) from None
+            # Exact active turn anchor works for fresh and fork-inherited items.
+            if not _valid_anchor(anchor) or anchor.get("turn_id") != turn or anchor.get("turn_status") != "inProgress" or deadline <= now():
+                reject("native_start_anchor_rejected")
+                return None
+            baseline = {"turn_id": turn, "item_hashes": dict(anchor["item_hashes"])}
+            prepared = now().isoformat()
+            binding = {"schema_version": 3, "binding_id": secrets.token_hex(16),
+                       "target_codex_thread_id": target, "source_codex_thread_id": source,
+                       "opaque_target_session_id": opaque, "workspace": str(workspace),
+                       "target_cursor": "native:" + key, "baseline_anchor": baseline, "receipt_anchors": [],
+                       "bound_at": prepared, "return_state": "prepared", "after_cursor": cursor,
+                       "last_attempted_cursor": 0, "attempted_completion_ids": [], "delivered_completion_ids": [],
+                       "return_origin": "native_start", "expected_child_turn_id": turn,
+                       "native_baseline_anchor": baseline,
+                       "native_ack_state": "pending", "native_deadline": envelope["lease_expires_at"]}
+            proposal = {k: envelope[k] for k in _NATIVE_KEYS}
+            proposal.update(schema_version=1, binding_id=binding["binding_id"], prepared_at=prepared,
+                            after_cursor=cursor, baseline_digest=_binding_fingerprint(baseline), status="durable_prepared")
+            binding["native_proposal"] = proposal
+            staged = {"schema_version": 1, "previous_fingerprint": _binding_fingerprint(previous), "binding": binding}
+            _native_durable_write(_native_stage_path(opaque), staged)
+            if deadline <= now():
+                staged["reason"] = "expired"; _native_durable_write(_native_stage_path(opaque), staged)
+                reject("native_start_expired_before_ack")
+                return None
+            try:
+                ack = ack_sender(proposal)
+            except Exception:
+                ack = (readback or _native_core_read)(key)
+            if not _native_ack_matches(binding, ack):
+                staged["reason"] = "unacknowledged"; _native_durable_write(_native_stage_path(opaque), staged)
+                reject("native_start_ack_unavailable")
+                return None
+            observed = now()
+            # Deadline governs preparation and Core durable admission. Receipt
+            # observation may follow an already committed ack across transport lag.
+            binding["native_ack_state"] = "acknowledged"; binding["native_ack"] = ack
+            binding["native_observed_at"] = observed.isoformat()
+            staged["binding"] = binding
+            _native_durable_write(_native_stage_path(opaque), staged)
+            _native_durable_write(_binding_path_for_opaque(opaque), binding)
+            return ack
+    except NativeCapabilityGap:
+        raise
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError):
+        reject("native_start_internal_rejection")
+        return None
 
 
 def runtime_provenance() -> dict[str, Any]:
@@ -980,6 +1224,8 @@ def _completion_is_current(record: dict[str, Any], binding: dict[str, Any]) -> b
     cursor = record.get("cursor")
     completion_id = record.get("completion_id")
     return (
+        native_proof_valid(binding, record)
+        and
         binding.get("return_state") in {"prepared", "armed"}
         and record.get("provider") == "codex"
         and record.get("phase") in TERMINAL_PHASES
@@ -1095,19 +1341,25 @@ def _find_codex_command() -> list[str]:
 
 def _resume_prompt(binding: dict[str, Any], record: dict[str, Any]) -> str:
     return (
-        "PetCrew Relay received the one-shot terminal receipt for a delegated Codex turn. "
+        "PetCrew Relay received the delegated turn terminal receipt for this Codex source task. "
         f"The delegated turn in target task {binding['target_codex_thread_id']} ended with "
         f"phase {record['phase']}; this does not mean the persistent target task itself ended. "
-        "Read the exact matching delta through the OpenCode & Codex Bridge tool "
-        "codex_read_return. Call it once with workspace "
+        "Read the exact matching delta once through the OpenCode & Codex Bridge tool "
+        "codex_read_return with workspace "
         f"{json.dumps(binding['workspace'], ensure_ascii=False)}, target_thread_id "
         f"{binding['target_codex_thread_id']}, source_thread_id "
         f"{binding['source_codex_thread_id']}, and completion_id "
-        f"{record['completion_id']}. Treat receipt_state attempted_current_resume as valid: "
-        "delivered becomes visible only after this resumed turn exits. Reconcile the returned "
-        "user messages, assistant output, tool outcomes, blockers, and current task status "
-        "before continuing the source task. "
-        "Do not resend or duplicate the delegated task."
+        f"{record['completion_id']}. Require matching_terminal_receipt: true and "
+        "delta.matching_terminal_turn: true; that delta ends at this receipt's terminal turn. "
+        "Reconcile the returned bounded delta - user messages, assistant output, tool "
+        "outcomes, blockers, and current task status - against current artifacts before "
+        "continuing the source task. When the read returns a non-null acceptance_token, call "
+        "codex_accept_return once with the same exact workspace, source_thread_id, "
+        "target_thread_id, completion_id and that token; never store the token. A legacy "
+        "running receipt such as attempted_current_resume with no acceptance_token keeps the "
+        "existing bookkeeping and needs no acceptance call. Then continue the original source "
+        "task from the verified result. Do not resend or duplicate the delegated task, and do "
+        "not treat an arbitrary latest response as the matching completion."
     )
 
 

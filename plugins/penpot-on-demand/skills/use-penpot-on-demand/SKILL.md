@@ -1,18 +1,17 @@
 ---
 name: use-penpot-on-demand
-description: Start, use, and stop Lisa's existing local Penpot MCP only for an explicitly requested Penpot design session. Use when Lisa invokes Penpot or asks to work in an existing Penpot file; do not activate for ordinary visual work that does not require Penpot.
+description: Start, use, and stop the user's existing local Penpot MCP only for an explicitly requested Penpot design session. Use when the user invokes Penpot or asks to work in an existing Penpot file; do not activate for ordinary visual work that does not require Penpot.
 ---
 
 # Penpot по требованию
 
 Do not keep a global Codex entry `mcp_servers.penpot`, even when it is disabled. This skill uses the
-existing scheduled task `Tribunska Penpot MCP` and a bundled local Streamable HTTP client, so Codex
+existing scheduled task `Penpot MCP` and a bundled local Streamable HTTP client, so Codex
 App Server never owns or probes the Penpot connection.
 
 ## Start
 
-1. Read the target project's visual rules before changing a design. For Atelier or Tribune, also
-   read the existing Penpot workflow referenced by that project's instructions.
+1. Read the target project's visual rules before changing a design.
 2. Run `scripts/manage_penpot.ps1 -Mode status`. Never infer availability from a task name alone.
 3. When the user explicitly requested Penpot work, run `scripts/manage_penpot.ps1 -Mode start`.
    This starts only the existing scheduled task and waits at most 120 seconds for loopback port
@@ -30,7 +29,7 @@ App Server never owns or probes the Penpot connection.
 - Keep the temporary file inside the current writable workspace and remove only that file after
   the call. Never put credentials, environment variables, or unrelated local data in it.
 - Prefer semantic names over stored Penpot UUIDs. Before changing an accepted board, export or
-  preserve the current version, clone it, and make a new version unless Lisa explicitly approves an
+  preserve the current version, clone it, and make a new version unless the user explicitly approves an
   in-place change.
 - After any uncertain timeout or disconnect, inspect the current Penpot file before repeating a
   mutation. A failed client response does not prove the design action failed.

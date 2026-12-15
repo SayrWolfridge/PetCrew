@@ -1,6 +1,6 @@
 # OpenCode adapter audit
 
-Date: 2026-07-19  
+Date: 2026-07-19
 Audited local version: OpenCode Desktop 1.17.13
 
 ## Outcome
@@ -40,15 +40,14 @@ global OpenCode plugin directory.
   from `LegacyLayout`. With `newLayoutDesigns=true`, the visible tab and project therefore remain
   unchanged. The same omission is still present in upstream `dev` at
   `adee738d1e4597a2d0d317ca61a1625eff289efa`.
-- On 2026-09-26, Lisa accepted a bounded Windows accessibility compatibility route for the retired
+- On 2026-09-26, the project adopted a bounded Windows accessibility compatibility route for the retired
   legacy layout. After the supported deep-link dispatch, PetCrew identifies exactly one visible
   `OpenCode` window belonging to the verified standard executable, toggles Home through UI
   Automation, limits selection to the `PetCrew Relay` server section, and invokes exactly one
   project whose accessible name matches the validated directory basename. It fails on missing or
   ambiguous controls and never sends keyboard text or mouse coordinates that could land in a live
   prompt. The route selects a project only; it does not add an absent project to the OpenCode client,
-  identify a session, or resume one. Live acceptance on 2026-09-26 required Lisa to register
-  `D:\Work\Sayr` once in OpenCode; the same Monitor card then opened the correct project.
+  identify a session, or resume one. An unregistered project must be added in OpenCode first.
 - Live acceptance then proved that Windows had no registered `opencode` URI class, so dispatching
   the supported URI through `explorer.exe` opened Documents. The supported application argument is
   therefore passed directly to the verified standard per-user `OpenCode.exe`; registry repair and

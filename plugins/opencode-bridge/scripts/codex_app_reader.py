@@ -319,6 +319,8 @@ def read_thread_delta(
     thread_id: str,
     anchor: dict[str, Any],
     *,
+    terminal_agent_id: str | None = None,
+    terminal_phase: str | None = None,
     client_factory: Callable[[], Any] = CodexAppClient,
 ) -> dict[str, Any]:
     baseline_turn_id = anchor.get("turn_id")
@@ -327,12 +329,22 @@ def read_thread_delta(
         raise ValueError("invalid baseline turn id")
     if not isinstance(baseline_hashes, dict):
         raise ValueError("invalid baseline item hashes")
+    if terminal_agent_id is not None and (
+        not isinstance(terminal_agent_id, str)
+        or len(terminal_agent_id) != 69
+        or not terminal_agent_id.startswith("turn:")
+        or any(c not in "0123456789abcdef" for c in terminal_agent_id[5:])
+        or terminal_phase not in {"completed", "failed", "cancelled"}
+    ):
+        raise ValueError("invalid terminal turn receipt")
 
     newer_desc: list[dict[str, Any]] = []
     baseline_delta: dict[str, Any] | None = None
     found_baseline = baseline_turn_id is None
     cursor: str | None = None
     thread_view: dict[str, Any] = {}
+    found_terminal = terminal_agent_id is None
+    terminal_turn_id: str | None = None
 
     with client_factory() as client:
         thread_result = client.request(
@@ -365,6 +377,17 @@ def read_thread_delta(
             for turn in data:
                 if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                     raise RuntimeError("Codex app-server returned an invalid turn")
+                if not found_terminal:
+                    opaque = "turn:" + hashlib.sha256(turn["id"].encode("utf-8")).hexdigest()
+                    if opaque != terminal_agent_id:
+                        if turn["id"] == baseline_turn_id:
+                            raise RuntimeError("terminal turn was not found after the baseline")
+                        continue
+                    expected = {"completed": "completed", "failed": "failed", "cancelled": "interrupted"}
+                    if turn.get("status") != expected[terminal_phase]:
+                        raise RuntimeError("terminal turn phase does not match its receipt")
+                    found_terminal = True
+                    terminal_turn_id = turn["id"]
                 if turn["id"] == baseline_turn_id:
                     found_baseline = True
                     changed_items = []
@@ -390,12 +413,14 @@ def read_thread_delta(
                     raise RuntimeError(
                         "Codex return delta exceeds the bounded turn limit; fresh manual review is required"
                     )
-            if found_baseline:
+            if found_baseline and found_terminal:
                 break
             cursor = result.get("nextCursor") if isinstance(result, dict) else None
             if cursor is None:
                 break
 
+    if not found_terminal:
+        raise RuntimeError("terminal turn was not found; refusing an ambiguous return")
     if not found_baseline:
         raise RuntimeError(
             "Codex return baseline was not found; refusing to report an ambiguous task delta"
@@ -424,4 +449,6 @@ def read_thread_delta(
         "baseline_turn_id": baseline_turn_id,
         "turn_count": len(visible_turns),
         "turns": visible_turns,
+        **({"terminal_turn_id": terminal_turn_id, "matching_terminal_turn": True}
+           if terminal_agent_id is not None else {}),
     }

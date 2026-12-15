@@ -36,7 +36,9 @@ function Invoke-RepositoryStep {
 Invoke-RepositoryStep "UI tests" "$repoRoot\apps\overlay" { npm test -- --run }
 Invoke-RepositoryStep "Web build" "$repoRoot\apps\overlay" { npm run build }
 Invoke-RepositoryStep "Rust format" "$repoRoot\apps\overlay\src-tauri" { cargo fmt --check }
-Invoke-RepositoryStep "Rust tests" "$repoRoot\apps\overlay\src-tauri" { cargo test }
+Invoke-RepositoryStep "Rust tests" "$repoRoot\apps\overlay\src-tauri" { cargo test --locked -- --test-threads=1 }
+# The account worker has its own import root.
+Invoke-RepositoryStep "Accounts tests" $repoRoot { python -B -m unittest discover -s apps\overlay\accounts-backend }
 Invoke-RepositoryStep "Codex plugin tests" $repoRoot { python -m unittest discover -s plugins\petcrew\tests }
 Invoke-RepositoryStep "OpenCode adapter tests" $repoRoot { node --test adapters\opencode\petcrew.test.mjs }
 Invoke-RepositoryStep "Bridge and Relay tests" $repoRoot { python -B -m unittest discover -s plugins\opencode-bridge\tests }

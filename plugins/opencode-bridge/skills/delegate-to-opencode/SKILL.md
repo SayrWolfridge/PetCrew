@@ -57,13 +57,13 @@ it to an explicitly authorized stronger reviewer before asking OpenCode to edit.
    - `wake_on_completion: true`;
    - `agent: plan` unless implementation was authorized.
    New sessions started through `opencode_start_task` default to
-   `opencode/mimo-v2.6-flash-free`. If Lisa selected another route for this new
+   `opencode/mimo-v2.6-flash-free`. If the user selected another route for this new
    task, pass the exact optional `model` string in `provider/model` format.
    Do not infer a provider/model change from a general task or token-economy
    request. Omit `model` when no override was selected; never substitute a route
    after an error. Follow-ups sent with `opencode_continue` accept no model
-   override and preserve the existing session model. Bridge does not inspect provider quotas and must not
-   claim that it will notice a free limit ending or automatically switch models.
+   override and preserve the existing session model. Only an explicitly configured service may retry a qualifying quota failure
+   through OpenCode Go. Confirm the effective route from the returned receipt.
 4. Check the tool result. It must say `state: submitted`, `wake_on_completion: true`,
    and `persistent_parent_binding: true`.
 5. End the Codex turn after reporting the submitted OpenCode session id and the model state in
@@ -81,41 +81,15 @@ it to an explicitly authorized stronger reviewer before asking OpenCode to edit.
    as the last user-confirmed model for later follow-ups. Do not start a model call, poll, or read
    an unqualified latest response merely to discover the model.
 
-   On Codex Desktop for Windows, do not promise that Relay will automatically continue the open
-   source task. Say instead that PetCrew will save the exact result and show a Monitor card; after
-   the card appears, Lisa should nudge the source task with a short message such as
-   `забери ответ OpenCode`. Codex then reads the saved receipt and continues. This is the expected
-   current workflow, not an exceptional failure. Do not say `я сама узнаю`, `ответ вернётся сюда
-   автоматически`, or an equivalent certainty while Desktop may retain the task writer.
-6. After either a genuine Relay resume or Lisa's pickup nudge, obtain the exact stored
-   `completion_id` and terminal `phase` for the bound session from the Relay/Monitor receipt path.
-   Call `opencode_read_session` once with that receipt and the exact session, continue the requested
-   Codex-side review from the returned matching assistant message, and do not resend the OpenCode
-   task or substitute the unqualified latest response. For `failed` or `cancelled`, read the exact
-   session without a receipt filter and report that terminal state.
-
-The binding belongs to the OpenCode session, not to one submitted prompt. Later terminal events
-from the same session are retained and routed to the same parent even when the follow-up was sent
-from OpenCode Desktop or its CLI. They may resume an independently writable task, but an open
-Windows Desktop task can require Lisa's pickup nudge. Do not re-arm the binding after every manual
-follow-up.
-
-## Standing repair authorization (Lisa, 2026-09-05)
-
-An audited, concrete repair or missing-test follow-up inside an already approved
-implementation objective/workspace may be sent to the same bound session with
-`agent: build` without asking Lisa again, including from an exact Relay return.
-Write a small versioned prompt and handoff with evidence, allowed writes, checks
-and stop condition first. Do not resend the original task: send only the new
-repair delta once, record dispatch and end the turn under the normal protocol.
-Reject duplicate/stale events. After two failed repairs of the same defect,
-pause the maker loop and document a changed diagnostic approach.
-
-This is not authority for new behavior/features, expanded scope, dependency
-installation/upgrades, real recordings outside agreed tests, external data
-transfer, other-project changes, new task creation or binding transfer. A next
-stage needs explicit execution approval in the agreed plan. Existing permission
-and safety gates still apply; do not permanently grant worker permissions.
+   For a Desktop source, distinguish a saved receipt, a queued notification
+   and a confirmed pickup. The source must have an enabled queue route for
+   automatic delivery. Manual pickup remains available when needed.
+6. On a notice, call `relay_consume_notice` and `relay_list_returns` with the
+   exact source identity. Read the matching `opencode_read_return` receipt,
+   verify the work, accept the exact read token via `opencode_accept_return`
+   and list again. Resolve the delivered notice only with a fresh resolution
+   token and leave unresolved results available for manual review.
+   A missing notification alone is never a reason to submit the task again.
 
 ## Ownership
 

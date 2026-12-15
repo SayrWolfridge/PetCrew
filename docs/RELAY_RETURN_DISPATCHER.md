@@ -1,25 +1,23 @@
 # Relay return dispatcher contract
 
-Status: production contract; Monitor recovery boundary updated 2026-09-27.
+## Delivery in the December 2026 source snapshot
 
-## Outcome
+The dispatcher records the exact provider, source task, session, completion and
+binding generation. For sources explicitly enabled in the local Desktop queue
+configuration, it can group pending returns into one notice per source. A
+successful queue submission identifies a message in that thread. It does not
+prove that the user has seen the result or that the work has passed review.
 
-The existing PetCrew Relay remains the only completion consumer and the only component that starts
-`codex exec resume`. OpenCode and Codex return receipts enter one durable dispatcher keyed by the
-source Codex task. Different sources may run in parallel; one source may have only one Relay-started
-Codex turn at a time.
+The receiving task consumes the notice, lists returns, reads each matching
+receipt, reviews the result and accepts the corresponding read token. It
+lists returns again before resolving the notice with a fresh resolution token.
+The short queue message carries routing identifiers. Pickup supplies the
+continuation instructions. A completed-turn witness can reconcile delivery
+against the exact notice. Uncertain delivery must be reconciled before resubmission.
 
-For delegated Codex tasks, the dispatcher preserves the existing autonomous processing contract.
-For OpenCode returns whose parent is a Windows Codex Desktop task, D-091 is also enforced in the
-runtime: the exact receipt is claimed, persisted and published as ready in Monitor, but Relay does
-not start a standalone Codex App Server status probe or `codex exec resume`. Those processes cannot
-share Desktop's writer and were adding avoidable work to the same App Server/state subsystem during
-observed queue stalls. Lisa's next message in the already-open source task is the supported pickup
-event; Codex then reads the exact stored receipt without resending OpenCode work.
-
-No timer, heartbeat, model poll, second Relay, recurring job, transcript write or automatic retry is
-part of the pickup path. A future supported same-owner Desktop queue endpoint may replace this
-policy after a separate production gate.
+When automatic pickup is unavailable, the Monitor can expose a manual pickup
+for a retained receipt. Acknowledging a card does not accept a provider result.
+The headless runner and manual pickup paths below describe distinct transports.
 
 ## Monitor recovery boundary
 
@@ -28,7 +26,7 @@ and exposes unauthenticated `GET /health` solely for generic readiness metadata.
 HTTP 200 JSON with `service=codex-return-reader`, `protocol_version=1`, `relay_ready`,
 `opencode_ready`, and overall `healthy`; it contains no secret, path, task identity, provider
 content, or process details. Every Codex anchor/delta operation remains protected by the existing
-Basic-auth secret. The reader probes the authenticated OpenCode `/global/health` endpoint itself,
+Basic-auth secret. The reader probes authenticated OpenCode health (including the V2 info endpoint),
 so Monitor never receives or reconstructs `OPENCODE_BRIDGE_PASSWORD`.
 
 Monitor treats a listener as ready only when the HTTP status and the complete health contract
@@ -189,7 +187,7 @@ A local lock cannot exclude a Desktop turn that starts after the final status ch
 Live Desktop concurrency remains a deployment canary. Source tests may prove the state machine and
 runner evidence contract, but cannot claim global Desktop exclusion.
 
-The production OpenCode pickup path deliberately bypasses this observer and runner entirely. The
+The Desktop queue path bypasses the standalone observer and headless runner. The
 observer remains available for Codex-to-Codex return handling and explicit read operations; it is
 not started merely because an OpenCode model completed.
 

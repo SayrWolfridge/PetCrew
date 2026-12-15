@@ -4,7 +4,22 @@ All notable changes to PetCrew are recorded here. The project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); release versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## Source snapshot · 2026-12-15
+
+- Monitor 0.1.0 adds project summaries, outstanding input indicators, return
+  tracking, account quotas, background checks and Windows diagnostics.
+  The public build keeps the stricter process identity checks from the public
+  baseline. Machine-specific SSH collectors and scheduled jobs are excluded.
+- Bridge/Relay 0.1.1+codex.20261020175500 supports OpenCode V2, bound session
+  model selection, coalesced Desktop notices, exact receipt pickup, delivery
+  witnesses and manual reconciliation. The shared Reader serves both MCP
+  routes. The optional Go fallback requires a local opt-in in this distribution.
+- Codex adapter 0.1.1+codex.20261021130000 and the OpenCode adapter include
+  corresponding lifecycle and receipt handling. The public verification suite
+  includes the account worker and serializes Rust tests sharing process state.
+- This is a source update. No service, installer, live data or binary is bundled.
+
+## Earlier unreleased changes
 
 ### Added
 

@@ -1,4 +1,6 @@
-# Local working baseline
+# Historical working baseline
+
+For the December source snapshot see [the changelog](CHANGELOG.md).
 
 Source candidate based on public commit 475725fd51a6053c7a114bd21adf34770028a04e with
 retained Monitor/Core production delta and OpenCode late-terminal repair.

@@ -55,13 +55,32 @@
         "started_at": { "type": ["string", "null"], "format": "date-time" },
         "raw_tool_name": { "type": ["string", "null"], "maxLength": 160 },
         "attention": { "$ref": "#/$defs/attention" },
+        "input_attention": { "$ref": "#/$defs/inputAttention" },
         "result": { "$ref": "#/$defs/result" },
         "navigation": { "$ref": "#/$defs/navigation" },
-        "return_receipt": { "$ref": "#/$defs/returnReceipt" }
+        "return_receipt": { "$ref": "#/$defs/returnReceipt" },
+        "coordination": { "$ref": "#/$defs/coordination" }
       }
     }
   },
   "$defs": {
+    "inputAttention": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["pending_count"],
+      "properties": {
+        "pending_count": { "type": "integer", "minimum": 1, "maximum": 64 }
+      }
+    },
+    "coordination": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["state", "transport"],
+      "properties": {
+        "state": { "enum": ["working", "return_pending", "manual_pickup", "delivery_uncertain", "retry_waiting", "accepted"] },
+        "transport": { "enum": ["headless", "desktop_queue", "manual", "unknown"] }
+      }
+    },
     "project": {
       "type": "object",
       "additionalProperties": false,
@@ -87,6 +106,7 @@
         "queued",
         "planning",
         "working",
+        "idle",
         "waiting_input",
         "waiting_approval",
         "blocked",

@@ -18,6 +18,10 @@ sys.path.insert(0, str(SCRIPTS))
 
 
 def _load(name: str, filename: str):
+    # Reuse the canonical module already imported by earlier test modules.
+    # Replacing it here splits sys.modules from their retained references.
+    if name in sys.modules:
+        return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, SCRIPTS / filename)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -31,16 +35,16 @@ relay = _load("opencode_relay", "opencode_relay.py")
 bridge = _load("opencode_bridge", "opencode_bridge.py")
 
 
-TARGET_THREAD_ID = "01a07246-023e-7fe1-91ef-a0ca77a4345d"
-OLD_SOURCE_THREAD_ID = "01a0728f-f260-71f2-9115-8618290837c1"
-NEW_SOURCE_THREAD_ID = "01a071f6-03f8-7611-b959-dbd23c7cd631"
-OTHER_TARGET = "019fd3ed-cb16-7362-af22-cf341aa706d5"
+TARGET_THREAD_ID = "01a00000-0000-7000-8000-a2779bdb3437"
+OLD_SOURCE_THREAD_ID = "01a00000-0000-7000-8000-4e0b33c2db7c"
+NEW_SOURCE_THREAD_ID = "01a00000-0000-7000-8000-31b040cb4ee4"
+OTHER_TARGET = "01a00000-0000-7000-8000-bde56cf77467"
 BASELINE_ANCHOR = {
-    "turn_id": "019fecdb-6d14-7972-a192-a56c38193837",
+    "turn_id": "01a00000-0000-7000-8000-bcac43905ade",
     "item_hashes": {"item-before-send": "a" * 64},
 }
 CURRENT_ANCHOR = {
-    "turn_id": "019fecdb-6d14-7972-a192-a56c38193838",
+    "turn_id": "01a00000-0000-7000-8000-668515782153",
     "item_hashes": {"item-after-send": "b" * 64},
 }
 

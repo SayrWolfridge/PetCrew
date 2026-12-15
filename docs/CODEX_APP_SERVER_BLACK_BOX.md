@@ -121,7 +121,7 @@ blocks the action. No background cleanup or polling is allowed.
 
 Pressure inspection must explain the next safe action instead of presenting an orphan count as
 the recovery verdict. If a recent fixed `turn_input_integrity_error` identifies one or more
-canonical thread ids, Monitor may show those ids and offer to open the task so Lisa can stop its
+canonical thread ids, Monitor may show those ids and offer to open the task so the user can stop its
 current turn in Codex. Opening a task is navigation only: Monitor does not claim external ownership
 of the Desktop turn and does not send `turn/interrupt`. If no exact task is known but a recent
 App Server timeout, queue rejection, model-list child-exit timeout, or request-pressure signal is

@@ -16,13 +16,13 @@ const agent: DemoAgent = {
   navigation: {
     kind: "task",
     label: "Открыть в Codex",
-    target: "019f9a58-1f22-7f63-bd1c-7c480dd3ea1d",
+    target: "01a00000-0000-7000-8000-1f159f67708b",
   },
   return_receipt: {
     session_id: "ses_exact_test",
     completion_id: `completion:${"a".repeat(64)}`,
     phase: "completed",
-    workspace: "C:\\Work\\PetCrew",
+    workspace: "C:\\Demo\\PetCrew",
   },
 };
 
@@ -31,7 +31,7 @@ describe("exact OpenCode pickup", () => {
     const prompt = pickupPrompt(agent);
     expect(prompt).toContain("ses_exact_test");
     expect(prompt).toContain(agent.return_receipt?.completion_id);
-    expect(prompt).toContain('"C:\\\\Work\\\\PetCrew"');
+    expect(prompt).toContain('"C:\\\\Demo\\\\PetCrew"');
     expect(prompt).toContain("Не переотправляй задачу");
   });
 
@@ -52,6 +52,16 @@ describe("exact OpenCode pickup", () => {
       nowMillis: Date.now(),
     }));
     expect(render(agent)).toContain("Забрать результат");
+    const pendingMarkup = render({ ...agent, input_attention: { pending_count: 1 } });
+    expect(pendingMarkup).toContain("Нужен ответ");
+    expect(pendingMarkup).toContain('class="agent__input-attention"');
+    expect(pendingMarkup).toContain("Забрать результат");
+    const withoutRoute = render({ ...agent, navigation: undefined, input_attention: { pending_count: 1 } });
+    expect(withoutRoute).toContain("ссылка на чат отсутствует");
+    expect(withoutRoute).not.toContain('<button class="agent__input-attention"');
+    for (const pending_count of [0, 65, 1.5]) {
+      expect(render({ ...agent, input_attention: { pending_count } })).not.toContain("Нужен ответ");
+    }
     expect(render({ ...agent, phase: "queued" })).not.toContain("Забрать результат");
   });
 

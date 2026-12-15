@@ -9,7 +9,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$taskName = "Tribunska Penpot MCP"
+$taskName = "Penpot MCP"
 $mcpPort = 4401
 $relatedPorts = @(4400, 4401, 4402)
 $expectedVersion = "2.15.4"

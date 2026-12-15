@@ -1,54 +1,61 @@
-# PetCrew Bridge / Relay source candidate
+# PetCrew Bridge and Relay
 
-This directory contains the independently installable Bridge/Relay module. It is
-an offline promotion candidate; editing it does not change an installed plugin.
+Bridge submits an authorized request to OpenCode or binds a delegated Codex
+task to its source. Relay records the exact completion and coordinates pickup.
+The Monitor shows progress and unread results independently of both services.
 
-Use standard Windows Python (or a project-owned environment). No Python packages
-are required. From this directory run:
+## Try the routing logic offline
+
+From this directory, with Python 3.12 on Windows, run
 
 ```powershell
+python -B -m unittest discover -s tests -p test_desktop_notice_witness.py
 python -B -m unittest discover -s tests
 ```
 
-`.codex-plugin/plugin.json` points to `.mcp.json`; MCP uses `python`, the relative
-`scripts/opencode_bridge.py` entry point and plugin working directory. Skills are
-under `skills/`. The module expects the separately configured loopback OpenCode
-service and PetCrew Core; tests mock those services and isolate local state.
+The tests use temporary stores, synthetic turns and local HTTP fixtures.
+[Integration tests](tests/test_relay_runtime_factory.py) exercise a shared
+journal, multiple completions and exact acceptance. [Witness tests](tests/test_desktop_notice_witness.py)
+check which completed turn matches a notice.
 
-The machine-specific legacy task installer has been removed from the distributable
-source; its historical version remains in Git history and local operational evidence.
-This candidate does not provide a portable service installer. Activation requires an
-audited exact source-registration/task-action change with backups and rollback.
-Do not register a second service, copy secrets into the repository, or edit installed
-caches by hand. See the repository installation guide for the component boundaries.
+## Runtime boundaries
 
-## New-task model selection contract
+The service entry point is [opencode_external_server.py](scripts/opencode_external_server.py).
+It runs OpenCode on loopback port 4098 and the Reader on 4099. The plugin
+manifest selects HTTP MCP at `http://127.0.0.1:4099/mcp`. The optional status
+reporter uses `/petcrew/mcp`. Both require the installation's
+`OPENCODE_BRIDGE_PASSWORD` through the bearer environment setting.
+The registered OpenCode V2 child uses its own credential.
 
-Job: choose the provider/model for one new OpenCode task without changing the
-global OpenCode configuration or existing sessions. The authority is the model
-explicitly requested by Lisa; omission retains the accepted Bridge default.
+Installing a plugin does not start the service. Review [activation and rollback](../../docs/INSTALLATION.md#bridge-and-relay)
+first. Source includes no scheduler registration, account credentials, private
+inbox routes, job definitions or Desktop queue allowlist.
 
-`opencode_start_task` accepts an optional string `model` in `provider/model`
-format, for example `opencode/mimo-v2.6-flash-free`. The first slash separates
-the provider; a model identifier may itself contain slash-separated segments.
-Empty segments, whitespace, and non-string values are rejected before creating
-a session or binding. Omit the field to use `opencode/mimo-v2.6-flash-free`.
-An explicit value is sent unchanged as OpenCode's `providerID`/`modelID` pair;
-Bridge never substitutes another model or provider. Availability, authentication,
-quota and pricing are owned by the connected OpenCode service, not inferred from
-the identifier. A submitted receipt reports the requested route, not proof of a
-successful model response.
+## How a result gets back
 
-Allowed state: a new task's explicit prompt model and its submission receipt.
-Forbidden state: changing provider connections, global defaults, prior sessions,
-Relay identity or permissions. `opencode_continue` accepts no model override and
-preserves the session model; passing `model` there fails before submission.
+1. Bind the source task, target session and workspace when submitting work.
+2. Persist an exact completion in the [return journal](scripts/return_journal.py).
+3. For an explicitly enabled source, enqueue a short notice for the original
+   Desktop thread. [Queue configuration](scripts/desktop_queue.py) is local.
+   A queued notice can still be waiting for Desktop to pick it up.
+4. Consume the notice, list returns, read the exact receipt and review the work.
+   Accept the receipt using its read token. List again and resolve the notice
+   with the fresh token. Keep uncertain results available for reconciliation.
 
-Fitness acceptance: test default and explicit routes, slash-containing model
-IDs, invalid input before mutation, rejected submissions without substitution,
-unchanged follow-ups and return binding. Exercise the installed MCP schema and
-stdio-to-HTTP request path against an isolated loopback fixture. A real model
-response and exact Relay pickup remain a separate live acceptance gate.
+Without a usable automatic route, open the retained result for manual pickup.
+See [delivery states](../../docs/RELAY_RETURN_DISPATCHER.md).
+
+## Models and cost
+
+`opencode_start_task` defaults to `opencode/mimo-v2.6-flash-free`.
+Actual availability and pricing depend on the connected service.
+Use `opencode_set_session_model` only with authorization for that idle, bound
+V2 session. It submits no prompt. `opencode_continue` uses that selection.
+
+The public distribution disables automatic changes of provider by default.
+Setting `PETCREW_ALLOW_GO_FALLBACK=1` on the service opts into a one-time
+retry on `opencode-go/mimo-v2.6-flash` after a qualifying free-quota failure.
+This can use paid quota. See [policy and safeguards](scripts/opencode_quota_fallback.py).
 
 ## Parent transfer workflow
 

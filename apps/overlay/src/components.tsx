@@ -9,6 +9,7 @@ import { agentDisclosureKey } from "./list-disclosure";
 import {
   displayProgress,
   elapsedWorkingLabel,
+  hasInputAttention,
   PHASE_LABELS,
   progressRatio,
   teamCounts,
@@ -116,20 +117,22 @@ export function AgentCard({
 }) {
   const hasResult = TERMINAL_PHASES.has(agent.phase) && Boolean(agent.result);
   const canAcknowledge = TERMINAL_PHASES.has(agent.phase) && Boolean(agent.unread);
+  const canPickup = Boolean(pickupPrompt(agent));
   const canOpen = Boolean(
     agent.navigation?.target
       && (agent.navigation.kind === "task"
-        || (agent.provider === "opencode" && agent.navigation.kind === "provider")),
+        || (agent.provider === "opencode" && agent.navigation.kind === "provider"))
+      && (!canPickup || hasInputAttention(agent)),
   );
-  const canPickup = Boolean(pickupPrompt(agent));
+  const openOnCard = canOpen && !canPickup;
   const elapsed = elapsedWorkingLabel(agent, nowMillis);
   const finishedAt = terminalTimeLabel(agent, nowMillis);
   const showDetails = !collapsible || expanded;
   const activate = () => {
-    if (canOpen && !canPickup) onOpen(agent);
+    if (openOnCard) onOpen(agent);
   };
   const activateFromKeyboard = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if (event.target !== event.currentTarget || !canOpen || canPickup) return;
+    if (event.target !== event.currentTarget || !openOnCard) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       activate();
@@ -138,12 +141,12 @@ export function AgentCard({
 
   return (
     <article
-      className={`agent agent--${agent.phase} agent--${density}${agent.unread ? " agent--unread" : ""}${canOpen && !canPickup ? " agent--clickable" : ""}${collapsible ? expanded ? " agent--expanded" : " agent--collapsed" : ""}`}
-      role={canOpen && !canPickup ? "button" : undefined}
-      tabIndex={canOpen && !canPickup ? 0 : undefined}
-      title={canOpen && !canPickup ? agent.navigation?.label : undefined}
-      onClick={canPickup ? undefined : activate}
-      onKeyDown={canPickup ? undefined : activateFromKeyboard}
+      className={`agent agent--${agent.phase} agent--${density}${agent.unread ? " agent--unread" : ""}${openOnCard ? " agent--clickable" : ""}${collapsible ? expanded ? " agent--expanded" : " agent--collapsed" : ""}`}
+      role={openOnCard ? "button" : undefined}
+      tabIndex={openOnCard ? 0 : undefined}
+      title={openOnCard ? agent.navigation?.label : undefined}
+      onClick={openOnCard ? activate : undefined}
+      onKeyDown={openOnCard ? activateFromKeyboard : undefined}
     >
       <div className="agent__signal" aria-hidden="true" />
       <div className="agent__main">
@@ -170,12 +173,19 @@ export function AgentCard({
           </span>
         </div>
         <strong className="agent__task" title={agent.task}>{agent.task}</strong>
+        {hasInputAttention(agent) ? (
+          openOnCard ? <span className="agent__input-attention">Нужен ответ</span> : canOpen ? (
+            <button className="agent__input-attention" type="button" onClick={() => onOpen(agent)}>
+              Нужен ответ
+            </button>
+          ) : <span className="agent__input-attention">Нужен ответ · ссылка на чат отсутствует</span>
+        ) : null}
         {showDetails ? (
           <div className="agent__details">
             <div className="agent__action">{hasResult ? agent.result : agent.current_action}</div>
             {canPickup ? (
               <div className="agent__pickup-row">
-                <button className="agent__pickup" type="button" onClick={() => onPickup(agent)}>
+                <button className="agent__pickup" type="button" onClick={(event) => { event.stopPropagation(); onPickup(agent); }}>
                   Забрать результат
                 </button>
                 <span>Скопирует запрос — вставьте его в Codex</span>

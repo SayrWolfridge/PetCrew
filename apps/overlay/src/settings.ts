@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
 export type TextSize = "normal" | "large" | "extra_large";
-export type CardLayout = "list" | "tiles";
+export type CardLayout = "list" | "tiles" | "projects";
 export type AppTheme = "dark" | "light";
 
 export interface WindowPlacement {

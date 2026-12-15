@@ -78,7 +78,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(asdict(result)), 6)
 
     def test_only_uuid_turn_ids_and_callback_once(self):
-        valid = "019fd3ed-cb16-7362-af22-cf341aa706d5"
+        valid = "01a00000-0000-7000-8000-bde56cf77467"
         for supplied, expected in ((valid, valid), ("private message", None), ([], None)):
             calls = []
             result = self.run_process(Process(encoded(

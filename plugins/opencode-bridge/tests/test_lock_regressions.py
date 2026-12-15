@@ -25,7 +25,7 @@ def _load_codex_relay():
 
 
 codex = _load_codex_relay()
-TARGET_THREAD_ID = "01a07246-023e-7fe1-91ef-a0ca77a4345d"
+TARGET_THREAD_ID = "01a00000-0000-7000-8000-a2779bdb3437"
 
 
 def _child_hold_lock(app_data: str, signal_path: str, hold_seconds: float) -> None:

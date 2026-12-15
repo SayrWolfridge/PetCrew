@@ -12,6 +12,12 @@ const MAX_EVENT_BYTES = 64 * 1024
 const POST_TIMEOUT_MS = 250
 const ACTIVE_RECOVERY_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_BOOTSTRAP_SESSIONS = 200
+const HUB_CACHE_FILE = "hub-cache.json"
+const MAX_CACHE_BYTES = 8 * 1024 * 1024
+const MAX_CACHE_AGENTS = 1000
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
+const IDLE_ACTION = "Сессия приостановлена в OpenCode"
+const ATTENTION_PHASES = new Set(["waiting_input", "waiting_approval", "blocked"])
 const RECOVERABLE_ACTIVE_EVENT_TYPES = new Set([
   "agent.started",
   "agent.progress",
@@ -193,6 +199,8 @@ function validOpaqueIdentity(value, prefix) {
 
 function recoverableActiveRoot(value, identity, now) {
   if (!value || typeof value !== "object" || !identity) return null
+  const recoverablePhase = (value.payload?.phase === "working" && RECOVERABLE_ACTIVE_EVENT_TYPES.has(value.event_type))
+    || (value.payload?.phase === "idle" && value.event_type === "agent.discovered")
   if (
     value.protocol_version !== PROTOCOL_VERSION ||
     value.provider !== PROVIDER ||
@@ -201,8 +209,7 @@ function recoverableActiveRoot(value, identity, now) {
     value.parent_agent_id != null ||
     !validOpaqueIdentity(value.session_id, "session:") ||
     !validOpaqueIdentity(value.agent_id, "root:") ||
-    !RECOVERABLE_ACTIVE_EVENT_TYPES.has(value.event_type) ||
-    value.payload?.phase !== "working" ||
+    !recoverablePhase ||
     value.payload?.result != null
   ) return null
   const occurredAt = Date.parse(value.occurred_at)
@@ -211,11 +218,42 @@ function recoverableActiveRoot(value, identity, now) {
   if (
     !Number.isFinite(occurredAt) ||
     !Number.isFinite(startedAt) ||
-    occurredAt > currentTime + 5 * 60 * 1000 ||
+    occurredAt > currentTime + MAX_FUTURE_SKEW_MS ||
     currentTime - occurredAt > ACTIVE_RECOVERY_TTL_MS ||
-    startedAt > occurredAt + 5 * 60 * 1000
+    startedAt > occurredAt + MAX_FUTURE_SKEW_MS
   ) return null
   return { startedAt: value.payload.started_at }
+}
+
+function recoverableCachedRoot(cache, identity, now) {
+  if (!identity || !cache || typeof cache !== "object" || Array.isArray(cache)) return null
+  if (!Array.isArray(cache.agents) || cache.agents.length > MAX_CACHE_AGENTS) return null
+  const matches = cache.agents.slice(0, MAX_CACHE_AGENTS).filter((agent) =>
+    agent &&
+    typeof agent === "object" &&
+    agent.provider === PROVIDER &&
+    agent.session_id === identity.session_id &&
+    agent.agent_id === identity.agent_id)
+  if (matches.length !== 1) return null
+  const agent = matches[0]
+  if (agent.parent_agent_id != null) return null
+  if (agent.phase !== "working" && agent.phase !== "idle") return null
+  if (agent.result != null || agent.unread || agent.attention != null) return null
+  const startedAt = Date.parse(agent.started_at)
+  const updatedAt = Date.parse(agent.updated_at)
+  const currentTime = now().getTime()
+  if (!Number.isFinite(startedAt) || !Number.isFinite(updatedAt)) return null
+  if (updatedAt > currentTime + MAX_FUTURE_SKEW_MS || startedAt > updatedAt) return null
+  return { startedAt: agent.started_at }
+}
+
+async function readCachedActiveRoot(root, identity, now) {
+  try {
+    const cache = await readSmallJson(join(root, HUB_CACHE_FILE), MAX_CACHE_BYTES)
+    return recoverableCachedRoot(cache, identity, now)
+  } catch {
+    return null
+  }
 }
 
 async function readPersistedActiveRoot(root, rawSessionId, now) {
@@ -225,6 +263,55 @@ async function readPersistedActiveRoot(root, rawSessionId, now) {
   try {
     const value = await readSmallJson(registryPath(root, identity), MAX_EVENT_BYTES)
     return recoverableActiveRoot(value, identity, now)
+  } catch (error) {
+    if (error?.code !== "ENOENT") return null
+  }
+  return readCachedActiveRoot(root, identity, now)
+}
+
+function validTerminalEventId(value) {
+  return typeof value === "string" && /^terminal:[0-9a-f]{64}$/.test(value)
+}
+
+function sanitizedTerminalRoot(value, identity, now) {
+  if (!value || typeof value !== "object" || !identity) return null
+  if (
+    value.protocol_version !== PROTOCOL_VERSION ||
+    value.provider !== PROVIDER ||
+    value.session_id !== identity.session_id ||
+    value.agent_id !== identity.agent_id ||
+    value.parent_agent_id != null ||
+    !validOpaqueIdentity(value.session_id, "session:") ||
+    !validOpaqueIdentity(value.agent_id, "root:") ||
+    value.event_type !== "agent.completed" ||
+    value.payload?.phase !== "completed" ||
+    value.payload?.result == null ||
+    !validTerminalEventId(value.event_id)
+  ) return null
+  const occurredAt = Date.parse(value.occurred_at)
+  const startedAt = Date.parse(value.payload?.started_at)
+  const currentTime = now().getTime()
+  if (
+    !Number.isFinite(occurredAt) ||
+    !Number.isFinite(startedAt) ||
+    occurredAt > currentTime + MAX_FUTURE_SKEW_MS ||
+    currentTime - occurredAt > ACTIVE_RECOVERY_TTL_MS ||
+    startedAt > occurredAt + MAX_FUTURE_SKEW_MS
+  ) return null
+  return {
+    eventId: value.event_id,
+    completedAt: value.occurred_at,
+    startedAt: value.payload.started_at,
+  }
+}
+
+async function readPersistedTerminalRoot(root, rawSessionId, now) {
+  if (!root) return null
+  const identity = stableRootIdentity(rawSessionId)
+  if (!identity) return null
+  try {
+    const value = await readSmallJson(registryPath(root, identity), MAX_EVENT_BYTES)
+    return sanitizedTerminalRoot(value, identity, now)
   } catch {
     return null
   }
@@ -308,25 +395,36 @@ function unwrapData(value) {
   return value?.data ?? value
 }
 
-function latestCompletedAssistant(messages, startedAt) {
+function isSuccessfulFinalAssistant(info) {
+  return Boolean(info)
+    && typeof info === "object"
+    && info.role === "assistant"
+    && info.finish === "stop"
+    && info.error == null
+    && typeof info.id === "string"
+    && info.id
+    && typeof info.time?.created === "number" && Number.isFinite(info.time.created)
+    && typeof info.time?.completed === "number" && Number.isFinite(info.time.completed)
+    && Number(info.time.completed) >= Number(info.time.created)
+}
+
+function latestCompletedAssistant(messages, startedAt, rawSessionId = null) {
   if (!Array.isArray(messages)) return null
   const startedMs = Date.parse(startedAt)
   if (!Number.isFinite(startedMs)) return null
   const infos = messages
     .map((message) => message?.info ?? message)
-    .filter((info) => info && typeof info === "object")
+    .filter((info) => info && typeof info === "object"
+      && (rawSessionId === null || info.sessionID === rawSessionId))
   const users = infos
     .filter((info) => info.role === "user"
       && typeof info.id === "string"
-      && Number.isFinite(Number(info.time?.created))
-      && Number(info.time.created) >= startedMs)
+      && Number.isFinite(Number(info.time?.created)))
     .sort((left, right) => Number(right.time.created) - Number(left.time.created))
   const latestUser = users[0] ?? null
-  const assistants = infos
+  const sameUserAssistants = infos
     .filter((info) => info.role === "assistant"
-      && typeof info.id === "string"
       && Number.isFinite(Number(info.time?.created))
-      && Number.isFinite(Number(info.time?.completed))
       && Number(info.time.created) >= startedMs
       && (
         latestUser === null
@@ -335,13 +433,58 @@ function latestCompletedAssistant(messages, startedAt) {
           && Number(info.time.created) >= Number(latestUser.time.created)
         )
       ))
-    .sort((left, right) => Number(right.time.completed) - Number(left.time.completed))
-  const assistant = assistants[0]
-  if (!assistant) return null
+    .sort((left, right) => Number(right.time.created) - Number(left.time.created))
+  const latest = sameUserAssistants[0]
+  if (!isSuccessfulFinalAssistant(latest)) return null
   return {
-    messageId: assistant.id,
-    completedAt: isoTime(Number(assistant.time.completed)),
+    messageId: latest.id,
+    completedAt: isoTime(Number(latest.time.completed)),
+    createdAt: Number(latest.time.created),
   }
+}
+
+function continuedToolStepProof(rows, rawSessionId, terminalRoot) {
+  if (!Array.isArray(rows) || !terminalRoot) return null
+  const infos = rows
+    .map((row) => row?.info ?? row)
+    .filter((info) => info && typeof info === "object" && info.sessionID === rawSessionId)
+  const terminalMs = Date.parse(terminalRoot.completedAt)
+  if (!Number.isFinite(terminalMs)) return null
+  const toolAssistant = infos.find((info) =>
+    info.role === "assistant" &&
+    typeof info.id === "string" &&
+    info.id &&
+    info.sessionID === rawSessionId &&
+    info.finish === "tool-calls" &&
+    info.error == null &&
+    Number.isFinite(Number(info.time?.created)) &&
+    Number.isFinite(Number(info.time?.completed)) &&
+    Number(info.time.completed) >= Number(info.time.created) &&
+    Number(info.time.completed) === terminalMs &&
+    terminalEventId(rawSessionId, info.id, "completed") === terminalRoot.eventId)
+  if (!toolAssistant) return null
+  const users = infos
+    .filter((info) => info.role === "user"
+      && typeof info.id === "string"
+      && Number.isFinite(Number(info.time?.created)))
+    .sort((left, right) => Number(right.time.created) - Number(left.time.created))
+  const latestUser = users[0] ?? null
+  if (!latestUser || toolAssistant.parentID !== latestUser.id) return null
+  const laterAssistants = infos
+    .filter((info) => info.role === "assistant" &&
+      info.sessionID === rawSessionId &&
+      info.parentID === latestUser.id &&
+      Number.isFinite(Number(info.time?.created)) &&
+      Number(info.time.created) > terminalMs)
+    .sort((left, right) => Number(right.time.created) - Number(left.time.created))
+  const newest = laterAssistants[0] ?? null
+  if (!newest) return null
+  if (
+    newest.time?.completed != null ||
+    newest.finish === "stop" ||
+    newest.error != null
+  ) return null
+  return { startedAt: isoTime(Number(newest.time.created)) }
 }
 
 function makeMapper(
@@ -349,6 +492,7 @@ function makeMapper(
   sink,
   now = () => new Date(),
   recoverActiveRoot = async () => null,
+  recoverTerminalRoot = async () => null,
 ) {
   const sessions = new Map()
   const activeTurns = new Map()
@@ -356,6 +500,7 @@ function makeMapper(
   const changeSummaries = new Map()
   const currentUsers = new Map()
   const assistantReceipts = new Map()
+  const latestAssistants = new Map()
   const pendingIdleTurns = new Set()
   let turnCounter = 0
 
@@ -472,6 +617,16 @@ function makeMapper(
     await emit(rawSessionId, eventType, basePayload(rawSessionId, "working", action, timestamp), timestamp)
   }
 
+  async function projectIdle(rawSessionId, timestamp) {
+    if (typeof rawSessionId !== "string" || !rawSessionId) return
+    if (!activeTurns.has(rawSessionId)) return
+    const previous = phases.get(rawSessionId)
+    if (previous === "idle") return
+    if (ATTENTION_PHASES.has(previous)) return
+    phases.set(rawSessionId, "idle")
+    await emit(rawSessionId, "agent.discovered", basePayload(rawSessionId, "idle", IDLE_ACTION, timestamp), timestamp)
+  }
+
   async function terminal(
     rawSessionId,
     phase,
@@ -496,6 +651,7 @@ function makeMapper(
     changeSummaries.delete(rawSessionId)
     currentUsers.delete(rawSessionId)
     assistantReceipts.delete(rawSessionId)
+    latestAssistants.delete(rawSessionId)
   }
 
   function rememberMessage(info, timestamp) {
@@ -510,6 +666,7 @@ function makeMapper(
       const previous = currentUsers.get(rawSessionId)
       if (previous?.messageId !== info.id) {
         assistantReceipts.delete(rawSessionId)
+        latestAssistants.delete(rawSessionId)
         pendingIdleTurns.delete(rawSessionId)
       }
       ensureTurn(rawSessionId, timestamp)
@@ -519,11 +676,8 @@ function makeMapper(
       })
       return null
     }
-    if (
-      info.role !== "assistant"
-      || !Number.isFinite(Number(info.time?.created))
-      || !Number.isFinite(Number(info.time?.completed))
-    ) return
+    if (info.role !== "assistant") return
+    if (typeof info.time?.created !== "number" || !Number.isFinite(info.time.created)) return
     const turn = activeTurns.get(rawSessionId)
     if (!turn) return
     const user = currentUsers.get(rawSessionId)
@@ -534,9 +688,23 @@ function makeMapper(
       && Number(info.time.created) < user.createdAt
     ) return
     if (!user && Number(info.time.created) < Date.parse(turn.startedAt)) return
+    const latest = latestAssistants.get(rawSessionId)
+    if (latest && (info.time.created < latest.createdAt
+      || (info.time.created === latest.createdAt && info.id !== latest.messageId))) return
+    latestAssistants.set(rawSessionId, { messageId: info.id, createdAt: info.time.created })
+    if (!isSuccessfulFinalAssistant(info)) {
+      const cached = assistantReceipts.get(rawSessionId)
+      if (
+        cached &&
+        Number.isFinite(Number(info.time?.created)) &&
+        Number(cached.createdAt ?? Number.NEGATIVE_INFINITY) < Number(info.time.created)
+      ) assistantReceipts.delete(rawSessionId)
+      return null
+    }
     const receipt = {
       messageId: info.id,
       completedAt: isoTime(Number(info.time.completed)),
+      createdAt: Number(info.time.created),
     }
     assistantReceipts.set(rawSessionId, receipt)
     return receipt
@@ -547,6 +715,7 @@ function makeMapper(
     const receipt = assistantReceipts.get(rawSessionId)
     if (!receipt) {
       pendingIdleTurns.add(rawSessionId)
+      await projectIdle(rawSessionId, timestamp)
       return
     }
     pendingIdleTurns.delete(rawSessionId)
@@ -562,17 +731,23 @@ function makeMapper(
     )
   }
 
-  async function recoverAssistantReceipt(rawSessionId, startedAt, client) {
+  async function readSessionMetadataRows(rawSessionId, client) {
     if (typeof client?.session?.messages !== "function") return null
     try {
-      const messages = unwrapData(await client.session.messages({
+      const rows = unwrapData(await client.session.messages({
         path: { id: rawSessionId },
-        query: { limit: 20 },
+        query: { directory: sessions.get(rawSessionId)?.directory ?? context.directory, limit: 20 },
       }))
-      return latestCompletedAssistant(messages, startedAt)
+      return Array.isArray(rows) ? rows : null
     } catch {
       return null
     }
+  }
+
+  async function recoverAssistantReceipt(rawSessionId, startedAt, client) {
+    const rows = await readSessionMetadataRows(rawSessionId, client)
+    if (!rows) return null
+    return latestCompletedAssistant(rows, startedAt, rawSessionId)
   }
 
   async function processEvent(envelope) {
@@ -674,14 +849,16 @@ function makeMapper(
   async function bootstrap(client) {
     try {
       const listed = unwrapData(await client?.session?.list?.({
+        url: "/experimental/session",
         query: {
           directory: "",
           roots: true,
           limit: MAX_BOOTSTRAP_SESSIONS,
         },
       }))
-      const sessions = (Array.isArray(listed) ? listed : [])
-        .filter((info) => info && typeof info.id === "string")
+      if (!Array.isArray(listed)) return
+      const sessions = listed
+        .filter((info) => info && typeof info.id === "string" && info.archived !== true)
         .sort((left, right) => {
           const leftUpdated = Number(left?.time?.updated) || 0
           const rightUpdated = Number(right?.time?.updated) || 0
@@ -689,26 +866,109 @@ function makeMapper(
         })
         .slice(0, MAX_BOOTSTRAP_SESSIONS)
       for (const info of sessions) remember(info)
-      const statuses = unwrapData(await client?.session?.status?.())
-      if (!statuses || typeof statuses !== "object") return
-      for (const [sessionID, status] of Object.entries(statuses)) {
-        if (status?.type === "busy" || status?.type === "retry") {
+
+      const statusByDirectory = new Map()
+      async function directoryStatus(directory) {
+        const key = typeof directory === "string" ? directory : ""
+        if (statusByDirectory.has(key)) return statusByDirectory.get(key)
+        let map = null
+        try {
+          const value = unwrapData(await client?.session?.status?.({ query: { directory: key } }))
+          if (
+            value &&
+            typeof value === "object" &&
+            !Array.isArray(value) &&
+            Object.values(value).every((status) => status &&
+              typeof status === "object" &&
+              ["busy", "retry", "idle"].includes(status.type))
+          ) map = value
+        } catch {
+          map = null
+        }
+        statusByDirectory.set(key, map)
+        return map
+      }
+
+      function liveTurnToken(rawSessionId) {
+        const turn = activeTurns.get(rawSessionId)
+        const user = currentUsers.get(rawSessionId)
+        return [
+          turn ? 1 : 0,
+          turn?.startedAt ?? "",
+          phases.get(rawSessionId) ?? "",
+          user?.messageId ?? "",
+        ].join("\0")
+      }
+
+      // A positive official busy observation also restores real work whose
+      // registry entry has not yet been persisted. A persisted terminal record
+      // stays authoritative and is handled by the legacy repair branch below.
+      const initialTokens = new Map(sessions.map((info) => [info.id, liveTurnToken(info.id)]))
+      const initialStatuses = await directoryStatus(context.directory)
+      for (const [sessionID, status] of Object.entries(initialStatuses ?? {})) {
+        const info = sessions.find((item) => item.id === sessionID)
+        if (!info || info.parentID || activeTurns.has(sessionID)) continue
+        if (liveTurnToken(sessionID) !== initialTokens.get(sessionID)) continue
+        if (status.type === "busy" || status.type === "retry") {
+          if (await recoverTerminalRoot(sessionID)) continue
+          if (liveTurnToken(sessionID) !== initialTokens.get(sessionID)) continue
           await working(sessionID, status.type === "retry" ? "Повторяет попытку" : "Работает над задачей", isoTime(now()), true)
         }
       }
+
       for (const info of sessions) {
         if (typeof info.parentID === "string" && info.parentID) continue
-        const statusType = statuses[info.id]?.type
-        if (statusType && statusType !== "idle") continue
+        const recoveryToken = liveTurnToken(info.id)
         const recovered = await recoverActiveRoot(info.id)
-        if (!recovered) continue
+        if (liveTurnToken(info.id) !== recoveryToken) continue
+        if (!recovered) {
+          if (activeTurns.has(info.id)) continue
+          const terminalRoot = await recoverTerminalRoot(info.id)
+          if (liveTurnToken(info.id) !== recoveryToken) continue
+          if (!terminalRoot) continue
+          if (typeof info.directory !== "string" || !info.directory) continue
+          const token = liveTurnToken(info.id)
+          const statuses = await directoryStatus(info.directory)
+          if (!statuses) continue
+          if (liveTurnToken(info.id) !== token) continue
+          const statusType = statuses[info.id]?.type
+          if (statusType === "busy" || statusType === "retry") continue
+          const rows = await readSessionMetadataRows(info.id, client)
+          if (liveTurnToken(info.id) !== token) continue
+          const proof = continuedToolStepProof(rows, info.id, terminalRoot)
+          if (!proof) continue
+          activeTurns.set(info.id, {
+            agentId: rootAgentId(info.id),
+            startedAt: proof.startedAt,
+          })
+          await working(info.id, "Работает над задачей", isoTime(now()), true)
+          pendingIdleTurns.add(info.id)
+          await projectIdle(info.id, isoTime(now()))
+          continue
+        }
+        if (activeTurns.has(info.id)) continue
+        const token = liveTurnToken(info.id)
+        const statuses = await directoryStatus(info.directory)
+        if (!statuses) continue
+        if (liveTurnToken(info.id) !== token) continue
+        const statusType = statuses[info.id]?.type
+        if (statusType === "busy" || statusType === "retry") {
+          await working(info.id, statusType === "retry" ? "Повторяет попытку" : "Работает над задачей", isoTime(now()), true)
+          continue
+        }
+        if (typeof info.directory !== "string" || !info.directory) continue
+        const receipt = await recoverAssistantReceipt(info.id, recovered.startedAt, client)
+        if (liveTurnToken(info.id) !== token) continue
         activeTurns.set(info.id, {
           agentId: rootAgentId(info.id),
           startedAt: recovered.startedAt,
         })
         phases.set(info.id, "working")
-        const receipt = await recoverAssistantReceipt(info.id, recovered.startedAt, client)
-        if (!receipt) continue
+        if (!receipt) {
+          pendingIdleTurns.add(info.id)
+          await projectIdle(info.id, isoTime(now()))
+          continue
+        }
         assistantReceipts.set(info.id, receipt)
         await refreshFinalDiff(info.id)
         await terminal(
@@ -749,12 +1009,22 @@ function createRuntime(options = {}) {
     return readPersistedActiveRoot(root, rawSessionId, now)
   }
 
-  return { deliver, recoverActiveRoot }
+  async function recoverTerminalRoot(rawSessionId) {
+    return readPersistedTerminalRoot(root, rawSessionId, now)
+  }
+
+  return { deliver, recoverActiveRoot, recoverTerminalRoot }
 }
 
 const PetCrewPlugin = async (context) => {
   const runtime = createRuntime()
-  const mapper = makeMapper(context, runtime.deliver, undefined, runtime.recoverActiveRoot)
+  const mapper = makeMapper(
+    context,
+    runtime.deliver,
+    undefined,
+    runtime.recoverActiveRoot,
+    runtime.recoverTerminalRoot,
+  )
   // OpenCode initializes plugins while its local server is still bootstrapping. Calling the
   // server-backed SDK synchronously here deadlocks desktop startup. Register hooks first, then let
   // the event loop run startup recovery after the plugin loader has completed.
@@ -778,13 +1048,16 @@ PetCrewPlugin.__test = Object.freeze({
   genericToolAction,
   changeSummary,
   terminalEventId,
+  isSuccessfulFinalAssistant,
   latestCompletedAssistant,
+  continuedToolStepProof,
   makeMapper,
   createRuntime,
   postEvent,
   stableRootIdentity,
   recoverableActiveRoot,
   readPersistedActiveRoot,
+  readPersistedTerminalRoot,
 })
 
 export { PetCrewPlugin }

@@ -485,11 +485,15 @@ h1, h2, p { margin: 0; }
 .hub-message {
   min-width: 0;
   color: var(--blue);
-  font-size: var(--font-tiny);
-  line-height: 1.35;
+  font-size: max(12px, var(--font-tiny));
+  line-height: 1.4;
+  max-height: min(30vh, 280px);
+  overflow-y: auto;
   overflow-wrap: anywhere;
   white-space: normal;
 }
+
+.hub-message:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
 .team {
   min-height: 0;
@@ -665,6 +669,7 @@ h1, h2, p { margin: 0; }
 .agent--unread { box-shadow: inset 0 0 0 1px rgba(156, 230, 176, 0.12); }
 .agent__signal { width: 3px; height: 28px; border-radius: 999px; background: #64716d; }
 .agent--working .agent__signal, .agent--planning .agent__signal { background: var(--blue); }
+.agent--idle .agent__signal { background: #64716d; }
 .agent--waiting_input .agent__signal, .agent--waiting_approval .agent__signal { background: var(--amber); box-shadow: 0 0 13px rgba(255, 199, 109, 0.5); }
 .agent--blocked .agent__signal, .agent--failed .agent__signal { background: var(--red); }
 .agent--completed .agent__signal { background: var(--green); }
@@ -694,6 +699,7 @@ h1, h2, p { margin: 0; }
 .provider--simulator { color: var(--blue); }
 .agent__project { min-width: 0; overflow: hidden; color: var(--project-text); font-size: var(--font-meta); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .agent__task { display: block; min-width: 0; margin-top: 3px; overflow: hidden; font-size: var(--font-task); text-overflow: ellipsis; white-space: nowrap; }
+.agent__input-attention { display: inline-block; margin-top: 3px; padding: 0; border: 0; background: transparent; color: var(--amber); font: inherit; font-size: var(--font-meta); font-weight: 600; text-align: left; }
 .agent__phase { flex: none; margin-left: auto; color: var(--muted); font-size: var(--font-meta); }
 .agent__action { margin-top: 4px; overflow: hidden; color: var(--action-text); font-size: var(--font-action); text-overflow: ellipsis; white-space: nowrap; }
 .agent--collapsed { padding-block: 8px; }

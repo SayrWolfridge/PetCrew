@@ -1,17 +1,11 @@
 {
   "mcpServers": {
     "petcrew": {
-      "command": "python",
-      "args": [
-        "scripts/petcrew_bridge.py",
-        "mcp"
-      ],
-      "cwd": ".",
-      "env": {
-        "PYTHONUTF8": "1"
-      },
+      "type": "http",
+      "url": "http://127.0.0.1:4099/petcrew/mcp",
+      "bearer_token_env_var": "OPENCODE_BRIDGE_PASSWORD",
       "required": false,
-      "startup_timeout_sec": 3.0,
+      "startup_timeout_sec": 12.0,
       "tool_timeout_sec": 2.0
     }
   }

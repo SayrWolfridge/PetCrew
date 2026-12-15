@@ -43,7 +43,7 @@ url = "2"
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = { version = "0.25.1", default-features = false, features = ["control", "input"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Diagnostics_ProcessSnapshotting", "Win32_System_Kernel", "Win32_System_ProcessStatus", "Win32_System_Console"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -20,8 +20,9 @@ describe("project grouped list wiring", () => {
 
     expect(disclosureHandler?.[1]).toContain("event.stopPropagation()");
     expect(disclosureHandler?.[1]).toContain("onToggleExpanded?.()");
-    expect(componentsSource).toContain("onClick={canPickup ? undefined : activate}");
-    expect(componentsSource).toContain("if (canOpen && !canPickup) onOpen(agent)");
+    expect(componentsSource).toContain("const openOnCard = canOpen && !canPickup");
+    expect(componentsSource).toContain("onClick={openOnCard ? activate : undefined}");
+    expect(componentsSource).toContain("if (openOnCard) onOpen(agent)");
   });
 
   it("binds a non-passive wheel handler to the actual agent list", () => {

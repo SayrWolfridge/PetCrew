@@ -1,19 +1,27 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import copy
 import hashlib
 import json
+import logging
 import os
+import re
 import secrets
 import threading
 from pathlib import Path
 from typing import Any, Callable
+
+from source_wake import SourceWakeState
+from notice_continuation import NOTICE_CONTINUATION
+from desktop_notice_witness import WITNESS_MARKER
 
 
 JOURNAL_VERSION = 2
 MAX_JOURNAL_RECORDS = 512
 MAX_RECEIPT_SUMMARIES_PER_SOURCE = 64
 MAX_STARTUP_SCAN = 4096
+_SOURCE_KEY_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 RECEIVED = "received"
 WAITING = "waiting"
@@ -59,6 +67,13 @@ UNCERTAIN_LABEL = (
 
 REPLAYABLE_LIFECYCLE = {RECEIVED, WAITING, LAUNCHING, RUNNING}
 
+# Providers that may use the exact owner Desktop CLI queue for a fresh bound
+# receipt, and therefore also keep the exact manual Monitor pickup when the
+# queue is disabled, paused or unavailable. Unknown providers are rejected.
+QUEUE_RETURN_PROVIDERS = frozenset({"opencode", "codex"})
+
+PROVIDER_DISPLAY = {"opencode": "OpenCode", "codex": "Codex", "cowork": "Коворк"}
+
 
 def _local_app_data() -> Path:
     value = os.environ.get("LOCALAPPDATA")
@@ -78,10 +93,10 @@ def outbox_dir() -> Path:
 def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    with temporary.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(temporary, path)
 
 
@@ -151,6 +166,8 @@ class ReturnRecord:
         "agent_id",
         "completed_at",
         "terminal_evidence",
+        "delivery_transport",
+        "queue_message_id",
     )
 
     def __init__(
@@ -197,6 +214,8 @@ class ReturnRecord:
         self.agent_id = agent_id
         self.completed_at = completed_at
         self.terminal_evidence: str | None = None
+        self.delivery_transport: str | None = None
+        self.queue_message_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,6 +245,8 @@ class ReturnRecord:
             "agent_id": self.agent_id,
             "completed_at": self.completed_at,
             "terminal_evidence": self.terminal_evidence,
+            "delivery_transport": self.delivery_transport,
+            "queue_message_id": self.queue_message_id,
         }
 
     @classmethod
@@ -258,6 +279,8 @@ class ReturnRecord:
         record.agent_id = data.get("agent_id", "")
         record.completed_at = data.get("completed_at", "")
         record.terminal_evidence = data.get("terminal_evidence")
+        record.delivery_transport = data.get("delivery_transport")
+        record.queue_message_id = data.get("queue_message_id")
         return record
 
 
@@ -268,6 +291,7 @@ class SourceJournal:
         self.pending_drain: list[str] = []
         self._next_sequence: int = 1
         self.status_outbox: list[dict[str, Any]] = []
+        self.source_wake: SourceWakeState | None = None
 
     def next_sequence(self) -> int:
         seq = self._next_sequence
@@ -280,10 +304,11 @@ class SourceJournal:
         self.status_outbox.append(_build_status_event(self.source_key, record))
         self._persist()
 
-    def update(self, record: ReturnRecord) -> None:
+    def update(self, record: ReturnRecord, *, publish_status: bool = True) -> None:
         record.updated_at = datetime.now(timezone.utc).isoformat()
         record.sequence = self.next_sequence()
-        self.status_outbox.append(_build_status_event(self.source_key, record))
+        if publish_status:
+            self.status_outbox.append(_build_status_event(self.source_key, record))
         self._persist()
 
     def get_by_job(self, job_id: str) -> ReturnRecord | None:
@@ -306,11 +331,51 @@ class SourceJournal:
 
     def _trim(self) -> None:
         while len(self.records) > MAX_RECEIPT_SUMMARIES_PER_SOURCE:
+            protected = self._wake_pending_jobs()
             removable = next((r for r in self.records
-                              if r.lifecycle in TERMINAL_LIFECYCLE and r.bookkeeping_closed), None)
+                              if self._retention_eligible(r, protected)), None)
             if removable is None:
                 raise RuntimeError("relay_capacity")
-            self.records.remove(removable)
+            self._remove_record(removable)
+
+    def _wake_pending_jobs(self) -> set[str]:
+        if self.source_wake is None:
+            return set()
+        return {
+            row["job_id"]
+            for row in self.source_wake.to_dict()["receipts"]
+            if row.get("state") in {"pending", "archived"}
+        }
+
+    def _retention_eligible(
+        self, record: ReturnRecord, protected_jobs: set[str]
+    ) -> bool:
+        return (
+            record.lifecycle in TERMINAL_LIFECYCLE
+            and record.bookkeeping_closed
+            and record.job_id not in protected_jobs
+            # The one-shot Cowork proof remains on disk across Reader restarts.
+            # Its exact journal record is the replay fence until pilot retirement.
+            and record.provider != "cowork"
+        )
+
+    def _remove_record(self, record: ReturnRecord) -> None:
+        original_records = list(self.records)
+        original_wake = (
+            copy.deepcopy(self.source_wake) if self.source_wake is not None else None
+        )
+        try:
+            self.records.remove(record)
+            if self.source_wake is not None:
+                retained = sorted({item.job_id for item in self.records})
+                self.source_wake.prune_acknowledged(
+                    self.source_wake.source_id, retained
+                )
+            self._persist()
+        except Exception:
+            self.records[:] = original_records
+            self.source_wake = original_wake
+            raise
 
     def _persist(self) -> None:
         path = _journal_path(self.source_key)
@@ -322,6 +387,8 @@ class SourceJournal:
             "pending_drain": self.pending_drain,
             "status_outbox": self.status_outbox,
         }
+        if self.source_wake is not None:
+            payload["source_wake"] = self.source_wake.to_dict()
         _atomic_json_write(path, payload)
 
     @classmethod
@@ -347,6 +414,18 @@ class SourceJournal:
         journal.pending_drain = [
             item for item in data.get("pending_drain", []) if isinstance(item, str)
         ]
+        raw_wake = data.get("source_wake")
+        if raw_wake is not None:
+            try:
+                state = SourceWakeState.from_dict(raw_wake)
+            except ValueError as error:
+                raise RuntimeError("source_wake_invalid") from error
+            if _source_key(state.source_id) != source_key:
+                raise RuntimeError("source_wake_identity_mismatch")
+            for record in journal.records:
+                if record.source_task_id != state.source_id:
+                    raise RuntimeError("source_wake_identity_mismatch")
+            journal.source_wake = state
         return journal
 
 
@@ -423,6 +502,9 @@ class ReturnJournal:
         error_class: str | None = None,
         is_new_turn: bool = False,
         terminal_evidence: str | None = None,
+        delivery_transport: str | None = None,
+        queue_message_id: str | None = None,
+        publish_status: bool = True,
     ) -> ReturnRecord | None:
         with self._lock:
             for journal in self._journals.values():
@@ -442,11 +524,15 @@ class ReturnJournal:
                     record.is_new_turn = is_new_turn
                     if terminal_evidence is not None:
                         record.terminal_evidence = terminal_evidence
+                    if delivery_transport is not None:
+                        record.delivery_transport = delivery_transport
+                    if queue_message_id is not None:
+                        record.queue_message_id = queue_message_id
                     if new_lifecycle == LAUNCHING:
                         record.launched_at = datetime.now(timezone.utc).isoformat()
                     if new_lifecycle == RUNNING and turn_started_at:
                         record.turn_started_at = turn_started_at
-                    journal.update(record)
+                    journal.update(record, publish_status=publish_status)
                     return record
             return None
 
@@ -490,7 +576,10 @@ class ReturnJournal:
             return sum(len(j.records) for j in self._journals.values())
 
     def _load_all(self) -> None:
-        paths = list(journal_dir().glob("*.json"))
+        # The directory also contains journals owned by other Bridge modules.
+        # Only canonical SHA256 source-key names belong to this journal schema.
+        paths = [path for path in journal_dir().glob("*.json")
+                 if _SOURCE_KEY_PATTERN.fullmatch(path.stem)]
         if len(paths) > MAX_STARTUP_SCAN:
             raise RuntimeError("relay_scan_capacity")
         for path in paths:
@@ -499,11 +588,11 @@ class ReturnJournal:
     def _make_room(self, target: SourceJournal) -> None:
         def remove_one(journals: list[SourceJournal]) -> bool:
             for item in journals:
+                protected = item._wake_pending_jobs()
                 removable = next((r for r in item.records
-                                  if r.lifecycle in TERMINAL_LIFECYCLE and r.bookkeeping_closed), None)
+                                  if item._retention_eligible(r, protected)), None)
                 if removable is not None:
-                    item.records.remove(removable)
-                    item._persist()
+                    item._remove_record(removable)
                     return True
             return False
         while len(target.records) >= MAX_RECEIPT_SUMMARIES_PER_SOURCE:
@@ -527,10 +616,150 @@ class ReturnJournal:
             record.bookkeeping_closed = record.bookkeeping_closed or closed
             self._get_journal(record.source_key)._persist()
 
+    def accept_pickup_receipt(
+        self,
+        source_task_id: str,
+        job_id: str,
+        *,
+        binding_lock: Callable[[ReturnRecord], Any],
+        validate: Callable[[ReturnRecord], bool],
+        acceptance_evidence: str = "source_pickup_accepted",
+    ) -> dict[str, Any]:
+        """Atomically persist canonical pickup acceptance with its wake ACK.
+
+        ``validate`` rechecks the exact read token and provider generation while
+        the caller-supplied provider binding lock is held. The journal write is
+        the durable boundary; provider bookkeeping belongs to the caller after
+        this method returns.
+        """
+        source_lock = self.get_source_lock(source_task_id)
+        with source_lock:
+            with self._lock:
+                source = self._get_journal(_source_key(source_task_id))
+                record = source.get_by_job(job_id)
+                if record is None or record.source_task_id != source_task_id:
+                    raise RuntimeError("pickup_receipt_missing")
+                if (record.turn_started_at or record.turn_id
+                        or record.lifecycle in {LAUNCHING, RUNNING, FAILED, UNCERTAIN}):
+                    raise RuntimeError("pickup_receipt_ineligible")
+                already = (
+                    record.lifecycle == FINISHED
+                    and record.terminal_evidence == acceptance_evidence
+                )
+                if record.lifecycle not in {RECEIVED, WAITING, FINISHED}:
+                    raise RuntimeError("pickup_receipt_ineligible")
+                with binding_lock(record):
+                    if validate(record) is not True:
+                        raise RuntimeError("pickup_binding_or_token_stale")
+
+                    wake = source.source_wake
+                    wake_row = None
+                    if wake is not None:
+                        identity = (record.provider, record.completion_id,
+                                    record.binding_generation, record.job_id)
+                        rows = wake.to_dict().get("receipts", [])
+                        exact = [row for row in rows if (
+                            row.get("provider"), row.get("completion_id"),
+                            row.get("binding_generation"), row.get("job_id"),
+                        ) == identity]
+                        partial = [row for row in rows if (
+                            row.get("job_id") == record.job_id
+                            or (row.get("provider"), row.get("completion_id"),
+                                row.get("binding_generation")) == identity[:3]
+                        )]
+                        if len(exact) > 1 or (not exact and partial):
+                            raise RuntimeError("source_pickup_integrity_error")
+                        if exact:
+                            wake_row = exact[0]
+
+                    # Snapshot all mutable in-memory fields and the exact file
+                    # bytes so even a persist wrapper that raises after replace
+                    # can roll the operation back to its previous durable state.
+                    previous_fields = {name: getattr(record, name)
+                                       for name in ReturnRecord.__slots__}
+                    previous_sequence = source._next_sequence
+                    previous_outbox = copy.deepcopy(source.status_outbox)
+                    previous_wake = copy.deepcopy(source.source_wake)
+                    path = _journal_path(source.source_key)
+                    try:
+                        previous_disk = path.read_bytes() if path.exists() else None
+                    except OSError as error:
+                        raise RuntimeError("journal_unreadable") from error
+                    latest = bool(source.records and max(source.records, key=lambda item: item.sequence)
+                                  is record)
+                    changed = False
+                    try:
+                        if wake_row is not None:
+                            ack = wake.acknowledge_receipt(
+                                source_task_id,
+                                {key: wake_row[key] for key in
+                                 ("provider", "completion_id", "binding_generation", "job_id")},
+                                verified=True,
+                            )
+                            if ack.get("status") not in {"acknowledged", "duplicate"}:
+                                raise RuntimeError("source_receipt_not_observed")
+                            changed = ack.get("status") == "acknowledged"
+                        if not already:
+                            if record.lifecycle != FINISHED:
+                                record.lifecycle = FINISHED
+                            record.terminal_evidence = acceptance_evidence
+                            record.updated_at = datetime.now(timezone.utc).isoformat()
+                            record.sequence = source.next_sequence()
+                            if latest:
+                                source.status_outbox.append(
+                                    _build_status_event(source.source_key, record)
+                                )
+                            changed = True
+                        if changed:
+                            source._persist()
+                    except Exception:
+                        for name, value in previous_fields.items():
+                            setattr(record, name, value)
+                        source._next_sequence = previous_sequence
+                        source.status_outbox[:] = previous_outbox
+                        source.source_wake = previous_wake
+                        try:
+                            if previous_disk is None:
+                                if path.exists():
+                                    path.unlink()
+                            else:
+                                temporary = path.with_name(
+                                    f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.rollback"
+                                )
+                                with temporary.open("wb") as stream:
+                                    stream.write(previous_disk)
+                                    stream.flush()
+                                    os.fsync(stream.fileno())
+                                os.replace(temporary, path)
+                        except OSError:
+                            # Keep the original operation error; callers still
+                            # see a failed acceptance and can diagnose the WAL.
+                            pass
+                        raise
+                    return {
+                        "accepted": True,
+                        "already_accepted": already,
+                        "card_updated": latest and not already,
+                        "wake_acknowledged": wake_row is not None,
+                    }
+
     def all_records(self) -> list[ReturnRecord]:
         with self._lock:
             self._load_all()
             return [r for j in self._journals.values() for r in j.records]
+
+    def refresh_presentation(self, job_id: str, expected_sequence: int) -> ReturnRecord | None:
+        """Reissue only an existing active card; keep delivery evidence untouched."""
+        with self._lock:
+            record = self.get_record(job_id)
+            if (record is None or record.sequence != expected_sequence
+                    or record.lifecycle not in ACTIVE_LIFECYCLE | {RECEIVED}):
+                return None
+            source = self._get_journal(record.source_key)
+            record.sequence = source.next_sequence()
+            source.status_outbox.append(_build_status_event(source.source_key, record))
+            source._persist()
+            return record
 
     def reconcile_startup(self, source_task_id: str) -> list[ReturnRecord]:
         with self._lock:
@@ -554,6 +783,82 @@ class ReturnJournal:
             for source in sources:
                 reconciled.extend(self.reconcile_startup(source))
             return reconciled
+
+    _SOURCE_WAKE_OPERATIONS = frozenset(
+        {
+            "intake_receipt",
+            "prepare_notice",
+            "record_submission",
+            "consume_notice",
+            "list_pending",
+            "acknowledge_receipt",
+            "archive_receipts",
+            "source_terminal",
+            "status",
+            "prune_acknowledged",
+            "open_manual_pickup",
+            "resolve_notice_manual",
+            "close_visible_notice",
+        }
+    )
+
+    def source_wake_snapshot(self, source_task_id: str) -> dict[str, Any] | None:
+        """Return an independent read-only copy of the cached wake metadata."""
+        SourceWakeState.create(source_task_id)
+        source_key = _source_key(source_task_id)
+        with self.get_source_lock(source_task_id):
+            with self._lock:
+                journal = self._get_journal(source_key)
+                if journal.source_wake is None:
+                    return None
+                return copy.deepcopy(journal.source_wake.to_dict())
+
+    def update_source_wake(
+        self,
+        source_task_id: str,
+        operation: str,
+        *args: Any,
+        create: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Run one whitelisted engine operation on the cached state.
+
+        The exact validated source UUID is injected as the first engine
+        argument. Absent state requires explicit create=True. The cached object
+        survives normal mutations; engine or persistence failures restore the
+        pre-call state, and the file is written only when the state changed.
+        """
+        SourceWakeState.create(source_task_id)
+        if not isinstance(operation, str) or operation not in self._SOURCE_WAKE_OPERATIONS:
+            raise ValueError("unsupported source_wake operation")
+        source_key = _source_key(source_task_id)
+        with self.get_source_lock(source_task_id):
+            with self._lock:
+                journal = self._get_journal(source_key)
+                original = (
+                    copy.deepcopy(journal.source_wake)
+                    if journal.source_wake is not None
+                    else None
+                )
+                before = (
+                    copy.deepcopy(journal.source_wake.to_dict())
+                    if journal.source_wake is not None
+                    else None
+                )
+                if journal.source_wake is None:
+                    if not create:
+                        raise RuntimeError("source_wake_absent")
+                    journal.source_wake = SourceWakeState.create(source_task_id)
+                state = journal.source_wake
+                try:
+                    result = getattr(state, operation)(source_task_id, *args, **kwargs)
+                    after = state.to_dict()
+                    if after != before:
+                        journal._persist()
+                except Exception:
+                    journal.source_wake = original
+                    raise
+                return copy.deepcopy(result)
 
 
 _GLOBAL_JOURNAL = ReturnJournal()
@@ -636,9 +941,19 @@ def _build_status_event(source_key: str, record: ReturnRecord) -> dict[str, Any]
         record.lifecycle == FINISHED
         and record.terminal_evidence == "monitor_pickup_ready"
     ):
-        label = "Результат OpenCode сохранён — напишите задаче забрать его"
+        display = PROVIDER_DISPLAY.get(record.provider, record.provider)
+        label = f"Результат {display} сохранён — напишите задаче забрать его"
+    if record.lifecycle == FINISHED and record.terminal_evidence == "source_pickup_accepted":
+        label = "Результат Codex принят в исходной задаче"
+    if record.lifecycle == FINISHED and record.terminal_evidence == "desktop_queue_accepted":
+        label = "Возврат поставлен в очередь Codex"
+    if record.lifecycle == UNCERTAIN and record.delivery_transport == "desktop_queue":
+        label = "Доставка в Codex не подтверждена — результат сохранён, повтор остановлен"
+    action = label
     if record.lifecycle == WAITING and record.error_class == "unstarted_busy":
-        label = "Codex пока не принимает возврат; результат сохранён"
+        label = "Результат сохранён — откройте задачу Codex"
+        action = ("Автопередача остановилась до запуска хода. Откройте исходную "
+                  "задачу и напишите: «забери сохранённый возврат Codex».")
     now = datetime.now(timezone.utc).isoformat()
     return {
         "protocol_version": "1.0",
@@ -654,13 +969,14 @@ def _build_status_event(source_key: str, record: ReturnRecord) -> dict[str, Any]
             "project": {"id": f"project:{source_key}", "name": "Relay Return", "path": None},
             "task": {"title": label, "detail": None},
             "phase": phase,
+            "coordination": coordination_for_return(record),
             "started_at": record.launched_at or record.created_at,
-            "current_action": label,
+            "current_action": action,
             "result": {
                 "summary": label,
                 "outcome": "success" if record.lifecycle == FINISHED else "failure",
                 "completed_at": record.updated_at or now,
-                "unread": True,
+                "unread": record.terminal_evidence != "source_pickup_accepted",
             } if record.lifecycle in TERMINAL_LIFECYCLE else None,
             "navigation": {
                 "kind": "task",
@@ -674,13 +990,55 @@ def _build_status_event(source_key: str, record: ReturnRecord) -> dict[str, Any]
                 "workspace": record.workspace,
             }} if (
                 record.provider == "opencode"
-                and record.lifecycle == FINISHED
-                and record.terminal_evidence == "monitor_pickup_ready"
-                and record.terminal_phase == "completed"
+                and (record.lifecycle == FINISHED and record.terminal_evidence in {
+                    "monitor_pickup_ready", "desktop_queue_accepted"
+                } or record.lifecycle == UNCERTAIN and record.delivery_transport == "desktop_queue")
+                and record.terminal_phase in {"completed", "failed", "cancelled"}
                 and record.opencode_session_id.startswith("ses_")
             ) else {}),
         },
     }
+
+
+COORDINATION_STATES = frozenset({
+    "working", "return_pending", "manual_pickup", "delivery_uncertain",
+    "retry_waiting", "accepted",
+})
+COORDINATION_TRANSPORTS = frozenset({
+    "headless", "desktop_queue", "manual", "unknown",
+})
+
+
+def coordination_for_return(record: ReturnRecord) -> dict[str, str]:
+    """Project exact Relay delivery evidence into the closed overview contract."""
+    if record.lifecycle in {LAUNCHING, RUNNING}:
+        state = "working"
+    elif record.lifecycle == FINISHED and record.terminal_evidence == "source_pickup_accepted":
+        state = "accepted"
+    elif record.lifecycle in {UNCERTAIN, FAILED}:
+        state = "delivery_uncertain"
+    elif record.lifecycle == FINISHED and record.terminal_evidence == "desktop_queue_accepted":
+        state = "return_pending"
+    elif (
+        record.lifecycle == FINISHED and record.terminal_evidence == "monitor_pickup_ready"
+    ) or (record.lifecycle == WAITING and record.error_class == "unstarted_busy"):
+        state = "manual_pickup"
+    elif record.lifecycle in {RECEIVED, WAITING}:
+        state = "retry_waiting"
+    elif record.lifecycle == FINISHED:
+        state = "return_pending"
+    else:
+        state = "delivery_uncertain"
+
+    transport = record.delivery_transport
+    if transport not in COORDINATION_TRANSPORTS:
+        if state in {"manual_pickup", "accepted"}:
+            transport = "manual"
+        elif record.lifecycle in {LAUNCHING, RUNNING}:
+            transport = "headless"
+        else:
+            transport = "unknown"
+    return {"state": state, "transport": transport}
 
 
 def source_status_probe(
@@ -773,8 +1131,10 @@ class ReturnDispatcher:
     def __init__(self, journal=None, *, status_probe=source_status_probe,
                  runner=None, command_prefix=None, on_state_change=None,
                  outbox=None, providers=None, publisher=None,
-                 monitor_pickup_providers=None):
+                 monitor_pickup_providers=None, queue_config=None, queue_runner=None,
+                 coalesced_queue=False, queue_wake=None, delivery_witness=None):
         from relay_runner import run_stream
+        from desktop_queue import config_for_source, submit_queue
         self._journal = journal or get_journal()
         self._status_probe = status_probe
         self._runner = runner or run_stream
@@ -784,8 +1144,317 @@ class ReturnDispatcher:
         self._providers = providers
         self._publisher = publisher
         self._monitor_pickup_providers = frozenset(monitor_pickup_providers or ())
+        self._queue_config = queue_config or config_for_source
+        self._queue_runner = queue_runner or submit_queue
+        self._queue_wake = queue_wake
+        self._delivery_witness = delivery_witness
         self._recovered = False
         self._wake_requested = set()
+        if type(coalesced_queue) is not bool:
+            raise ValueError("coalesced_queue must be a boolean")
+        self._coalesced_queue = coalesced_queue
+
+    @staticmethod
+    def _wake_receipt(record):
+        return dict(provider=record.provider, completion_id=record.completion_id,
+                    binding_generation=record.binding_generation, job_id=record.job_id,
+                    workspace=record.workspace, session=record.session_id)
+
+    def _coalesced_record_update(self, record, state=None, **evidence):
+        """Atomic record WAL/rollback; only the newest record publishes a card."""
+        with self._journal._lock:
+            source = self._journal._get_journal(record.source_key)
+            before = {name: copy.deepcopy(getattr(record, name)) for name in record.__slots__}
+            old_sequence = source._next_sequence
+            old_outbox = copy.deepcopy(source.status_outbox)
+            try:
+                if state is not None and state != record.lifecycle:
+                    if not _validate_transition(record.lifecycle, state):
+                        raise RuntimeError("invalid_return_transition")
+                    record.lifecycle = state
+                for name, value in evidence.items():
+                    setattr(record, name, value)
+                if state == LAUNCHING:
+                    record.launched_at = datetime.now(timezone.utc).isoformat()
+                source.update(record, publish_status=source.records[-1].job_id == record.job_id)
+            except Exception:
+                for name, value in before.items():
+                    setattr(record, name, value)
+                source._next_sequence = old_sequence
+                source.status_outbox[:] = old_outbox
+                raise
+        # Publication and optional callbacks run outside the global journal lock.
+        self._notify(record)
+        return record
+
+    def _coalesced_manual(self, record, error_class=None):
+        if record.lifecycle not in {RECEIVED, WAITING, LAUNCHING, FINISHED}:
+            return record
+        self._coalesced_record_update(record, FINISHED,
+                                      terminal_evidence="monitor_pickup_ready",
+                                      error_class=error_class)
+        self._coalesced_bookkeeping(record, closed=True)
+        return record
+
+    def _coalesced_bookkeeping(self, record, *, claimed=False, closed=False):
+        """Persist flags without status publication, restoring them on write failure."""
+        with self._journal._lock:
+            source = self._journal._get_journal(record.source_key)
+            before = record.claimed, record.bookkeeping_closed
+            record.claimed = record.claimed or claimed
+            record.bookkeeping_closed = record.bookkeeping_closed or closed
+            try:
+                source._persist()
+            except Exception:
+                record.claimed, record.bookkeeping_closed = before
+                raise
+
+    def _coalesced_claim(self, record):
+        if record.claimed:
+            return True
+        if (self._providers is not None
+                and (not self._providers.validate(record) or not self._providers.claim(record))):
+            self._coalesced_record_update(record, FAILED, error_class="stale_binding")
+            self._coalesced_bookkeeping(record, closed=True)
+            return False
+        self._coalesced_bookkeeping(record, claimed=True)
+        return True
+
+    def _notice_members(self, plan):
+        """Resolve every immutable identity against the actual claimed journal."""
+        source = plan["source_id"]
+        members = []
+        seen = set()
+        for receipt in plan["receipts"]:
+            record = self._journal.get_record(receipt["job_id"])
+            if (record is None or record.job_id in seen or not record.claimed
+                    or record.source_task_id != source
+                    or record.provider not in QUEUE_RETURN_PROVIDERS
+                    or any(getattr(record, key) != receipt[key] for key in
+                           ("provider", "completion_id", "binding_generation", "job_id"))
+                    or (record.provider == "opencode" and record.codex_thread_id != source)
+                    or record.lifecycle not in {WAITING, LAUNCHING, FINISHED}
+                    or (record.lifecycle == FINISHED
+                        and record.terminal_evidence != "monitor_pickup_ready")
+                    or self._providers is None or not self._providers.validate(record)):
+                return None
+            seen.add(record.job_id)
+            members.append(record)
+        return members if members and len(members) == plan["count"] else None
+
+    def _prepared_notice_current(self, plan):
+        snapshot = self._journal.source_wake_snapshot(plan["source_id"])
+        if snapshot is None:
+            return False
+        notice = next((n for n in snapshot["notices"] if not n["closed"]), None)
+        identities = {"|".join(r[key] for key in
+                     ("provider", "completion_id", "binding_generation", "job_id"))
+                      for r in plan["receipts"]}
+        return (notice is not None and notice["notice_id"] == plan["notice_id"]
+                and notice["queue_state"] == "prepared"
+                and set(notice["receipts"]) == identities
+                and len(notice["receipts"]) == len(plan["receipts"]))
+
+    @staticmethod
+    def _source_notice_prompt(plan):
+        # Queue text can survive every compaction. Keep the protocol in the
+        # authenticated pickup response, and the two exact routing IDs here.
+        return ("PetCrew source return notice. Call relay_consume_notice("
+                f"source_thread_id={plan['source_id']}, notice_id={plan['notice_id']}). "
+                "Follow its instructions for relay_list_returns.")
+
+    @staticmethod
+    def _legacy_source_notice_prompt(plan):
+        # Match queued v1 messages verbatim across a Reader restart.
+        source, notice = plan["source_id"], plan["notice_id"]
+        cowork = ("For a listed cowork receipt use cowork_read_return and cowork_accept_return "
+                  "with its exact source_thread_id, session_id and completion_id. "
+                  if any((row.partition("|")[0] if isinstance(row, str) else row["provider"])
+                         == "cowork" for row in plan["receipts"]) else "")
+        return (f"PetCrew source return notice. source_thread_id={source}; notice_id={notice}. "
+                f"Call relay_consume_notice with source_thread_id={source}, notice_id={notice}; "
+                f"then relay_list_returns with source_thread_id={source}. "
+                "Read each listed exact provider receipt once, reconcile it with the original "
+                "authorized outcome and current artifacts, then accept that exact read token. "
+                "Keep unread or unavailable receipts for explicit manual reconciliation. " + cowork +
+                "Process this internal notice quietly. " + NOTICE_CONTINUATION + " "
+                "Report only a verified user-plan milestone, a changed "
+                "project blocker, or a decision requiring Owner. Resolve a delivered notice "
+                "with the fresh list token after reconciliation.")
+
+    def _submit_source_notice(self, plan):
+        """Send an already-persisted plan once through the existing queue runner."""
+        from desktop_queue import QueueEvidence
+        source = plan["source_id"]
+        with self._journal.get_source_lock(source):
+            if not self._prepared_notice_current(plan):
+                return "stale"
+            members = self._notice_members(plan)
+            executable = self._queue_config(source)
+            if members is None or executable is None:
+                self._journal.update_source_wake(source, "record_submission", plan["notice_id"],
+                                                 outcome="no_spawn")
+                for receipt in plan["receipts"]:
+                    record = self._journal.get_record(receipt["job_id"])
+                    if record is not None and record.source_task_id == source:
+                        self._coalesced_manual(record, "queue_admission_changed" if executable is None
+                                               else "stale_binding")
+                return "pickup_ready"
+            try:
+                for record in members:
+                    if record.lifecycle == WAITING:
+                        self._coalesced_record_update(record, LAUNCHING,
+                                                      delivery_transport="desktop_queue")
+                # WAL publication may execute arbitrary owner callbacks. Validate
+                # all members, the exact prepared lease and admission afterwards.
+                failure = None
+                if not self._prepared_notice_current(plan):
+                    failure = 'notice_lease_changed'
+                elif self._notice_members(plan) is None:
+                    failure = 'stale_binding'
+                elif self._queue_config(source) != executable:
+                    failure = 'queue_admission_changed'
+                elif self._notice_members(plan) is None:
+                    failure = 'stale_binding'
+                if failure is not None:
+                    if self._prepared_notice_current(plan):
+                        self._journal.update_source_wake(source, "record_submission", plan["notice_id"],
+                                                         outcome="no_spawn")
+                    for record in members:
+                        self._coalesced_manual(record, failure)
+                    return "pickup_ready"
+            except Exception:
+                # Nothing was spawned. Durable prepared intent blocks a second
+                # attempt even if storing this no-spawn proof also fails.
+                if self._prepared_notice_current(plan):
+                    self._journal.update_source_wake(source, "record_submission", plan["notice_id"],
+                                                     outcome="no_spawn")
+                for record in members:
+                    if record.lifecycle == LAUNCHING:
+                        self._coalesced_manual(record, "pre_submission_failed")
+                raise
+            prompt = self._source_notice_prompt(plan)
+            if self._delivery_witness is not None:
+                prompt += WITNESS_MARKER
+            try:
+                evidence = self._queue_runner(executable, source, prompt, members[0].workspace)
+            except Exception:
+                evidence = QueueEvidence(error_class="runner_exception", spawned=True)
+            if not isinstance(evidence, QueueEvidence):
+                evidence = QueueEvidence(error_class="invalid_runner_evidence", spawned=True)
+            accepted = (evidence.accepted and evidence.queue_message_id is not None
+                        and evidence.exit_code == 0 and evidence.error_class is None)
+            outcome = "queued" if accepted else (
+                "no_spawn" if evidence.error_class == "spawn_failed" and not evidence.spawned
+                else "uncertain")
+            # Preserve measured notice proof before any per-record update. Failed
+            # persistence leaves prepared->uncertain recovery, never a retry.
+            submission = self._journal.update_source_wake(
+                source, "record_submission", plan["notice_id"], outcome=outcome,
+                queue_message_id=evidence.queue_message_id if accepted else None,
+                retryable_no_spawn=(evidence.error_class == "spawn_failed"
+                                    and evidence.spawned is False))
+            if submission["queue_state"] == "queued":
+                for record in members:
+                    self._coalesced_record_update(record, FINISHED, exit_code=0,
+                        terminal_evidence="desktop_queue_accepted", delivery_transport="desktop_queue",
+                        queue_message_id=submission["queue_message_id"], error_class=None)
+                    if self._providers.complete(record):
+                        self._coalesced_bookkeeping(record, closed=True)
+                if self._queue_wake is not None and any(
+                    record.terminal_phase == "completed" for record in members
+                ):
+                    try:
+                        wake = self._queue_wake(source)
+                    except Exception:
+                        wake = None
+                    if not isinstance(wake, dict) or wake.get("accepted") is not True:
+                        logging.getLogger(__name__).warning(
+                            "Native wake failed for queued Relay notice %s", plan["notice_id"]
+                        )
+                return "queued"
+            if submission["queue_state"] == "retained_manual":
+                for record in members:
+                    self._coalesced_manual(record, evidence.error_class or "spawn_failed")
+                return "pickup_ready"
+            for record in members:
+                if record.lifecycle == LAUNCHING:
+                    self._coalesced_record_update(record, UNCERTAIN, exit_code=evidence.exit_code,
+                        error_class=evidence.error_class or "missing_queue_receipt",
+                        delivery_transport="desktop_queue")
+                # Already-FINISHED manual delta keeps its canonical lifecycle;
+                # ambiguous delivery is recorded on the exact notice lease.
+            return "failed"
+
+    def _close_finished_desktop_slot(self, source):
+        if self._delivery_witness is None:
+            return False
+        wake = self._journal.source_wake_snapshot(source)
+        notice = next((item for item in wake["notices"] if not item["closed"]), None)
+        if notice is None or notice["queue_state"] != "queued" or notice["delivery_observed"]:
+            return False
+        prompt = self._source_notice_prompt(notice) + WITNESS_MARKER
+        if not self._delivery_witness(source, prompt):
+            legacy = self._legacy_source_notice_prompt(notice) + WITNESS_MARKER
+            if not self._delivery_witness(source, legacy):
+                return False
+        return self._journal.update_source_wake(
+            source, "close_visible_notice", notice["notice_id"], notice["queue_message_id"]
+        )
+
+    def _process_coalesced_event(self, event):
+        records = self._journal.all_records()
+        sources = {r.source_task_id for r in records if r.lifecycle in {RECEIVED, WAITING}}
+        with self._journal._lock:
+            sources.update(source.source_wake.source_id for source in self._journal._journals.values()
+                           if source.source_wake is not None
+                           and source.source_wake.status(source.source_wake.source_id)["notice"] is not None)
+        for source in sorted(sources):
+            if not self._providers.source_matches_event(source, event):
+                continue
+            with self._journal.get_source_lock(source):
+                if self._journal.source_wake_snapshot(source) is not None:
+                    terminal = self._journal.update_source_wake(
+                        source, "source_terminal", event["completion_id"],
+                        allow_no_spawn_retry=True)
+                    plan = terminal["plan"]
+                    if terminal["reason"] == "awaiting_notice_delivery" and self._close_finished_desktop_slot(source):
+                        plan = self._journal.update_source_wake(source, "prepare_notice")
+                    if plan is not None:
+                        self._submit_source_notice(plan)
+                self.drain_source(source)
+        route = self._providers.lookup_event(event)
+        if route is None:
+            return "unrouted"
+        source = route["source_task_id"]
+        with self._journal.get_source_lock(source):
+            # Publication outside the global lock permits independent sources to
+            # progress while this source's queue IO owns its source lock.
+            record = self._journal.intake(**route)
+            if record.lifecycle in TERMINAL_LIFECYCLE:
+                return "stale"
+            self._notify(record)
+            if record.lifecycle == RECEIVED:
+                self._coalesced_record_update(record, WAITING)
+            if not self._coalesced_claim(record):
+                return "stale"
+            if not self._providers.validate(record):
+                self._coalesced_record_update(record, FAILED, error_class="stale_binding")
+                self._coalesced_bookkeeping(record, closed=True)
+                return "stale"
+            if record.provider not in self._monitor_pickup_providers:
+                return self.drain_source(source)
+            enrolled = self._journal.update_source_wake(source, "intake_receipt",
+                self._wake_receipt(record), create=True)
+            if not enrolled["accepted"]:
+                self._coalesced_manual(record, "wake_capacity" if enrolled["overflow"] else None)
+                return "pickup_ready"
+            self._close_finished_desktop_slot(source)
+            plan = self._journal.update_source_wake(source, "prepare_notice")
+            if plan is None:
+                self._coalesced_manual(record)
+                return "pickup_ready"
+            return self._submit_source_notice(plan)
 
     def publish_pending(self):
         # Transition and envelope were one atomic journal write. Stage externally
@@ -800,6 +1469,44 @@ class ReturnDispatcher:
                     source._persist()
         if self._publisher is not None:
             self._outbox.replay_on_reconnect(self._publisher)
+
+    def restore_missing_navigation(self, snapshot):
+        """Refresh only a retained Relay card whose transient task link was lost."""
+        agents = snapshot.get("agents") if isinstance(snapshot, dict) else None
+        if not isinstance(agents, list):
+            return 0
+        cards = {agent.get("agent_id"): agent for agent in agents
+                 if isinstance(agent, dict) and isinstance(agent.get("agent_id"), str)}
+        latest = {}
+        for record in self._journal.all_records():
+            if record.lifecycle in ACTIVE_LIFECYCLE | {RECEIVED}:
+                previous = latest.get(record.source_key)
+                if previous is None or record.sequence > previous.sequence:
+                    latest[record.source_key] = record
+        refreshed = 0
+        for record in latest.values():
+            card = cards.get(relay_agent_id(record.source_task_id))
+            if (not isinstance(card, dict) or card.get("provider") != "codex"
+                    or card.get("project") != "Relay Return"
+                    or card.get("session_id") != relay_session_id(record.source_task_id)):
+                continue
+            navigation = card.get("navigation")
+            if (isinstance(navigation, dict) and navigation.get("kind") == "task"
+                    and navigation.get("target") == record.source_task_id):
+                continue
+            last_sequence = card.get("last_sequence")
+            if type(last_sequence) is not int or last_sequence > record.sequence:
+                continue
+            with self._journal._lock:
+                source = self._journal._get_journal(record.source_key)
+                pending_dir = outbox_dir() / source.source_key
+                if source.status_outbox or any(pending_dir.glob("*.json")):
+                    continue
+                if self._journal.refresh_presentation(record.job_id, record.sequence) is not None:
+                    refreshed += 1
+        if refreshed:
+            self.publish_pending()
+        return refreshed
 
     def _notify(self, record):
         self.publish_pending()
@@ -844,10 +1551,24 @@ class ReturnDispatcher:
             if record is None:
                 return None
             if record.lifecycle == RECEIVED:
-                self._transition(record, WAITING)
-            if not self._claim(record):
+                if self._coalesced_queue:
+                    self._coalesced_record_update(record, WAITING)
+                else:
+                    self._transition(record, WAITING)
+            if not (self._coalesced_claim(record) if self._coalesced_queue else self._claim(record)):
                 return record
             if provider in self._monitor_pickup_providers:
+                if self._coalesced_queue:
+                    # Enrollment/submission belongs only to fresh process_event
+                    # admission or a returned source-terminal delta plan. A drain
+                    # or startup call cannot enroll/replay historical receipts.
+                    return self._coalesced_manual(record)
+                # Optional owner queue transport is restricted to a fresh,
+                # claimed provider receipt. Historical manual jobs stay terminal.
+                executable = (self._queue_config(source_task_id)
+                              if provider in QUEUE_RETURN_PROVIDERS else None)
+                if executable is not None:
+                    return self._queue_return(record, source_task_id, prompt_builder, executable)
                 # A Desktop-owned Codex task can retain its writer for the app
                 # lifetime. Starting a second app-server status probe and a
                 # headless `codex exec resume` cannot prove or share that
@@ -904,6 +1625,66 @@ class ReturnDispatcher:
                                  error_class=evidence.error_class or "missing_terminal_evidence")
             return record
 
+    def _queue_return(self, record, source_task_id, prompt_builder, executable):
+        from desktop_queue import QueueEvidence
+        # The submission source is always the exact bound parent. Only an
+        # OpenCode receipt repeats that UUID as its own thread; a Codex target
+        # stays distinct and is checked against the current provider binding by
+        # validate(), which also re-verifies target, generation and receipt.
+        if (record.provider not in QUEUE_RETURN_PROVIDERS
+                or record.source_task_id != source_task_id
+                or (record.provider == "opencode"
+                    and record.codex_thread_id != source_task_id)
+                or self._providers is None or not self._providers.validate(record)):
+            self._transition(record, FAILED, error_class="stale_binding")
+            self._journal.mark_bookkeeping(record.job_id, closed=True)
+            return record
+        try:
+            prompt = prompt_builder(record)
+        except Exception:
+            self._transition(record, FAILED, error_class="stale_binding")
+            self._journal.mark_bookkeeping(record.job_id, closed=True)
+            return record
+        if not self._providers.validate(record):
+            self._transition(record, FAILED, error_class="stale_binding")
+            self._journal.mark_bookkeeping(record.job_id, closed=True)
+            return record
+        # WAL precedes the only submission. Exceptions after possible acceptance
+        # leave a launching/uncertain receipt, never a retryable waiting job.
+        self._transition(record, LAUNCHING, delivery_transport="desktop_queue")
+        # WAL publication can run callbacks/network IO. Ownership and an explicit
+        # user pause must still be current at the actual submission boundary.
+        if not self._providers.validate(record):
+            self._transition(record, FAILED, error_class="stale_binding")
+            self._journal.mark_bookkeeping(record.job_id, closed=True)
+            return record
+        if self._queue_config(source_task_id) != executable:
+            self._transition(record, FINISHED, error_class="queue_admission_changed",
+                             terminal_evidence="monitor_pickup_ready")
+            self._journal.mark_bookkeeping(record.job_id, closed=True)
+            return record
+        try:
+            evidence = self._queue_runner(executable, source_task_id, prompt, record.workspace)
+        except Exception:
+            evidence = QueueEvidence(error_class="runner_exception", spawned=True)
+        if not isinstance(evidence, QueueEvidence):
+            evidence = QueueEvidence(error_class="invalid_runner_evidence", spawned=True)
+        if (evidence.accepted and evidence.queue_message_id is not None
+                and evidence.exit_code == 0 and evidence.error_class is None):
+            self._transition(record, FINISHED, exit_code=0,
+                             terminal_evidence="desktop_queue_accepted",
+                             queue_message_id=evidence.queue_message_id)
+            if self._providers.complete(record):
+                self._journal.mark_bookkeeping(record.job_id, closed=True)
+        elif evidence.error_class == "spawn_failed" and not evidence.spawned:
+            self._transition(record, FINISHED, error_class="spawn_failed",
+                             terminal_evidence="monitor_pickup_ready")
+            self._journal.mark_bookkeeping(record.job_id, closed=True)
+        else:
+            self._transition(record, UNCERTAIN, exit_code=evidence.exit_code,
+                             error_class=evidence.error_class or "missing_queue_receipt")
+        return record
+
     def drain_on_terminal(self, provider, source_task_id, prompt_builder, workspace,
                           codex_thread_id):
         results = []
@@ -930,8 +1711,13 @@ class ReturnDispatcher:
         # Close finished-but-not-delivered crash window without running a model.
         for record in records:
             if record.lifecycle == FINISHED and not record.bookkeeping_closed:
+                if self._coalesced_queue and record.terminal_evidence == "monitor_pickup_ready":
+                    continue
                 if self._providers is not None and self._providers.complete(record):
-                    self._journal.mark_bookkeeping(record.job_id, closed=True)
+                    if self._coalesced_queue:
+                        self._coalesced_bookkeeping(record, closed=True)
+                    else:
+                        self._journal.mark_bookkeeping(record.job_id, closed=True)
         self.publish_pending()
         return sorted({r.source_task_id for r in records
                        if r.lifecycle in {RECEIVED, WAITING}})
@@ -967,6 +1753,8 @@ class ReturnDispatcher:
             if last is not None and last.lifecycle == FINISHED:
                 if last.terminal_evidence == "monitor_pickup_ready":
                     return "pickup_ready"
+                if last.terminal_evidence == "desktop_queue_accepted":
+                    return "queued"
                 return "resumed"
             if last is not None and last.lifecycle in {FAILED, UNCERTAIN}:
                 return "failed"
@@ -979,6 +1767,8 @@ class ReturnDispatcher:
     def process_event(self, event):
         if not isinstance(event, dict):
             return "invalid"
+        if self._coalesced_queue:
+            return self._process_coalesced_event(event)
         # Source terminal is an event-driven drain signal even when not a child receipt.
         for source in {r.source_task_id for r in self._journal.all_records()
                        if r.lifecycle in {RECEIVED, WAITING}}:
@@ -1009,14 +1799,23 @@ _PRODUCTION_DISPATCHER = None
 
 def production_dispatcher():
     global _PRODUCTION_DISPATCHER
+    from desktop_queue import wake_native_thread
+    from desktop_notice_witness import finished_notice_visible
     import relay_providers
     journal = get_journal()
     if _PRODUCTION_DISPATCHER is None or _PRODUCTION_DISPATCHER._journal is not journal:
+        codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        sqlite_home = os.environ.get("CODEX_SQLITE_HOME")
+        use_local_history = not sqlite_home or Path(sqlite_home).absolute() == codex_home.absolute()
         _PRODUCTION_DISPATCHER = ReturnDispatcher(
             journal,
             providers=relay_providers,
             publisher=_status_publisher,
-            monitor_pickup_providers={"opencode"},
+            monitor_pickup_providers=set(QUEUE_RETURN_PROVIDERS),
+            coalesced_queue=True,
+            queue_wake=wake_native_thread,
+            delivery_witness=(lambda source, prompt: finished_notice_visible(codex_home, source, prompt))
+            if use_local_history else None,
         )
     return _PRODUCTION_DISPATCHER
 

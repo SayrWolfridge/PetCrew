@@ -4,6 +4,7 @@ export type AgentPhase =
   | "queued"
   | "planning"
   | "working"
+  | "idle"
   | "waiting_input"
   | "waiting_approval"
   | "blocked"
@@ -47,6 +48,11 @@ export interface DemoAgent {
   started_at?: string | null;
   result?: string;
   unread?: boolean;
+  input_attention?: { pending_count: number };
+  coordination?: {
+    state: "working" | "return_pending" | "manual_pickup" | "delivery_uncertain" | "retry_waiting" | "accepted";
+    transport: "headless" | "desktop_queue" | "manual" | "unknown";
+  };
   navigation?: {
     kind: "task" | "terminal" | "folder" | "provider";
     label: string;

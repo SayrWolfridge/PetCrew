@@ -15,9 +15,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parents[1] / 'scripts'))
 from relay_runner import RunEvidence, run_stream
 
-SOURCE = '019fd933-87b0-7d93-9666-bf02bf4f03d5'
-TARGET = '019fd3ed-cb16-7362-af22-cf341aa706d5'
-OTHER = '019fe6a7-09e3-75f0-a368-4eb18afd746e'
+SOURCE = '01a00000-0000-7000-8000-dc670399ebf7'
+TARGET = '01a00000-0000-7000-8000-bde56cf77467'
+OTHER = '01a00000-0000-7000-8000-6fa30b6bc173'
 
 
 class ProductionTests(unittest.TestCase):
@@ -135,10 +135,7 @@ class ProductionTests(unittest.TestCase):
         self.o.process_completion_record(self.event())
         pending = list(self.j.outbox_dir().rglob('*.json'))
         self.assertEqual(len(pending), 5)
-        self.assertNotIn(
-            'Use opencode_read_session',
-            ''.join(p.read_text(encoding='utf-8') for p in pending),
-        )
+        self.assertNotIn('Use opencode_read_session', ''.join(p.read_text() for p in pending))
         self.engine._publisher = self.publish
         self.engine.recover()
         self.assertEqual(len(self.calls), 1)
@@ -192,7 +189,7 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(waiting.error_class, 'unstarted_busy')
         self.assertFalse(self.calls)
         self.assertTrue(any(
-            e['payload']['task']['title'].startswith('Codex пока не принимает возврат')
+            e['payload']['task']['title'].startswith('Результат сохранён — откройте задачу Codex')
             for e in self.events
         ))
 
@@ -360,6 +357,32 @@ class ProductionTests(unittest.TestCase):
         finished = self.j.get_journal().all_records()[0]
         self.assertEqual(finished.lifecycle, 'finished')
         self.assertTrue(finished.bookkeeping_closed)
+
+    def test_stream_reconnect_restores_existing_relay_card_link_only(self):
+        self.status = 'active'
+        self.o.process_completion_record(self.event(provider='codex'))
+        record = self.j.get_journal().all_records()[0]
+        snapshot = {'agents': [{
+            'provider': 'codex',
+            'project': 'Relay Return',
+            'session_id': self.j.relay_session_id(SOURCE),
+            'agent_id': self.j.relay_agent_id(SOURCE),
+            'last_sequence': record.sequence,
+            'navigation': None,
+        }]}
+        snapshot_response = io.BytesIO(json.dumps(snapshot).encode('utf-8'))
+        stream_response = io.BytesIO(b'')
+        before = len(self.events)
+        with mock.patch.object(self.o, '_petcrew_discover',
+                               return_value=('http://127.0.0.1:1', 'fake')), \
+             mock.patch.object(self.o, '_flush_pending_result_ready'), \
+             mock.patch.object(self.o.urllib.request, 'urlopen',
+                               side_effect=[snapshot_response, stream_response]):
+            self.o._stream_once(threading.Event())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.j.get_journal().all_records()[0].lifecycle, 'waiting')
+        self.assertEqual(len(self.events), before + 1)
+        self.assertEqual(self.events[-1]['payload']['navigation']['target'], SOURCE)
 
     def test_completion_cursor_does_not_ack_unpersisted_exception(self):
         cursors = []

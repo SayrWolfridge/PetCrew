@@ -23,6 +23,7 @@ pub enum TextSize {
 pub enum CardLayout {
     List,
     Tiles,
+    Projects,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -217,6 +218,12 @@ mod tests {
         std::env::temp_dir().join(format!("petcrew-settings-{name}-{suffix}.json"))
     }
 
+    fn load_from_json(raw: &str) -> AppSettings {
+        serde_json::from_str::<AppSettings>(raw)
+            .map(AppSettings::validated)
+            .unwrap_or_default()
+    }
+
     #[test]
     fn defaults_are_large_list_and_dark() {
         let settings = AppSettings::default();
@@ -272,5 +279,64 @@ mod tests {
         let validated = settings.validated();
         assert_eq!(validated.preferences.theme, AppTheme::Light);
         assert!(validated.window.is_none());
+    }
+
+    #[test]
+    fn card_layout_roundtrips_list_tiles_and_projects() {
+        for (layout, encoded) in [
+            (CardLayout::List, "\"list\""),
+            (CardLayout::Tiles, "\"tiles\""),
+            (CardLayout::Projects, "\"projects\""),
+        ] {
+            assert_eq!(serde_json::to_string(&layout).expect("encode"), encoded);
+            assert_eq!(
+                serde_json::from_str::<CardLayout>(encoded).expect("decode"),
+                layout
+            );
+        }
+    }
+
+    #[test]
+    fn default_layout_and_schema_version_remain_list_and_one() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.preferences.card_layout, CardLayout::List);
+        assert_eq!(settings.schema_version, 1);
+        assert_eq!(
+            serde_json::to_string(&CardLayout::List).expect("encode"),
+            "\"list\""
+        );
+    }
+
+    #[test]
+    fn stored_list_tiles_and_projects_preferences_all_load() {
+        let load_layout = |layout: &str| {
+            let raw = format!(
+                r#"{{"schema_version":1,"text_size":"large","card_layout":"{layout}","theme":"dark","recent_completed_limit":10,"window":null}}"#
+            );
+            load_from_json(&raw)
+        };
+
+        assert_eq!(
+            load_layout("list").preferences.card_layout,
+            CardLayout::List
+        );
+        assert_eq!(
+            load_layout("tiles").preferences.card_layout,
+            CardLayout::Tiles
+        );
+        assert_eq!(
+            load_layout("projects").preferences.card_layout,
+            CardLayout::Projects
+        );
+    }
+
+    #[test]
+    fn unknown_card_layout_still_falls_back_to_defaults() {
+        assert_eq!(
+            load_from_json(
+                r#"{"schema_version":1,"text_size":"large","card_layout":"wall","theme":"dark","recent_completed_limit":10,"window":null}"#
+            ),
+            AppSettings::default()
+        );
     }
 }

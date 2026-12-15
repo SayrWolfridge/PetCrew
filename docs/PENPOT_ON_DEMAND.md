@@ -5,12 +5,12 @@ status: installed manual-only; live design acceptance deferred after Codex App S
 
 ## Purpose contract
 
-- `job_to_be_done`: дать Codex полноценную работу с живым Penpot-файлом только тогда, когда Лиса
+- `job_to_be_done`: дать Codex полноценную работу с живым Penpot-файлом только тогда, когда пользователь
   явно просит Penpot, не заставляя Codex App Server постоянно подключаться к выключенному порту.
 - Боль: глобально включённый HTTP MCP создаёт фоновые connection failures, а прежняя Windows-задача
   запускала watchdog при каждом входе в систему даже без дизайнерской работы.
 - Источник истины: текущий Penpot-файл и его plugin UI для дизайна; существующая scheduled task
-  `Tribunska Penpot MCP` для локального сервера; отсутствие `mcp_servers.penpot` в Codex config;
+  `Penpot MCP` для локального сервера; отсутствие `mcp_servers.penpot` в Codex config;
   этот документ и skill `use-penpot-on-demand` для жизненного цикла.
 
 ## Allowed state
@@ -43,16 +43,7 @@ status: installed manual-only; live design acceptance deferred after Codex App S
    закрытые порты.
 6. Существующий сервер, запущенный не этим навыком, не останавливается.
 
-## Rollback and current gate
+## Local setup
 
-Prechange scheduled-task XML and launcher copy:
-`C:/Work/PetCrew/artifacts/backups/penpot-on-demand-prechange-20260914-1310`.
-
-The exact npm package `@penpot/mcp@2.15.4`, manual-only scheduled task, and skill-only plugin are
-installed. The first live start proved that Penpot can build and expose its local services, but also
-coincided with a Codex App Server six-slot queue stall. The global Penpot config entry was therefore
-removed, and the controller was corrected to detect both IPv4 and IPv6 loopback. Do not repeat the
-live design smoke during the current session. A later acceptance run is limited to start -> list ->
-one read-only Penpot call -> stop, after a fresh Codex start confirms no background Penpot catalog
-entry. Rollback re-registers the saved task XML, restores the protected Codex config backup, removes
-the plugin, and stops only the exact task started by the smoke.
+The scheduled task name is an example. Keep task definitions, machine paths,
+backups and installation-specific instructions outside the repository.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import sys
 import unittest
 from pathlib import Path
@@ -15,9 +16,9 @@ sys.modules[SPEC.name] = reader
 SPEC.loader.exec_module(reader)
 
 
-THREAD_ID = "019fd3ed-cb16-7362-af22-cf341aa706d5"
-BASELINE_TURN = "019fecdb-6d14-7972-a192-a56c38193837"
-NEW_TURN = "019fecdb-6d14-7972-a192-a56c38193838"
+THREAD_ID = "01a00000-0000-7000-8000-bde56cf77467"
+BASELINE_TURN = "01a00000-0000-7000-8000-bcac43905ade"
+NEW_TURN = "01a00000-0000-7000-8000-668515782153"
 
 
 class FakeClient:
@@ -187,6 +188,37 @@ class CodexAppReaderTests(unittest.TestCase):
                 {"turn_id": BASELINE_TURN, "item_hashes": {}},
                 client_factory=factory_for(client),
             )
+
+    def test_exact_receipt_excludes_later_turns_across_pages(self) -> None:
+        terminal = {"id": NEW_TURN, "status": "completed",
+                    "items": [{"id": "answer", "type": "agentMessage", "text": "exact"}]}
+        later = {"id": "later", "status": "inProgress",
+                 "items": [{"id": "later-answer", "type": "agentMessage", "text": "unrelated"}]}
+        baseline = {"id": BASELINE_TURN, "status": "completed", "items": []}
+        client = FakeClient([
+            ("thread/read", {"thread": {"id": THREAD_ID}}),
+            ("thread/turns/list", {"data": [later], "nextCursor": "page2"}),
+            ("thread/turns/list", {"data": [terminal, baseline], "nextCursor": None}),
+        ])
+        delta = reader.read_thread_delta(THREAD_ID, {"turn_id": BASELINE_TURN, "item_hashes": {}},
+            terminal_agent_id="turn:" + hashlib.sha256(NEW_TURN.encode()).hexdigest(),
+            terminal_phase="completed", client_factory=factory_for(client))
+        self.assertTrue(delta["matching_terminal_turn"])
+        self.assertEqual(delta["terminal_turn_id"], NEW_TURN)
+        self.assertEqual([t["turn_id"] for t in delta["turns"]], [NEW_TURN])
+        self.assertNotIn("unrelated", str(delta))
+
+    def test_missing_or_wrong_phase_terminal_fails_closed(self) -> None:
+        for turns in ([{"id": BASELINE_TURN, "items": []}],
+                      [{"id": NEW_TURN, "status": "inProgress", "items": []}]):
+            client = FakeClient([
+                ("thread/read", {"thread": {"id": THREAD_ID}}),
+                ("thread/turns/list", {"data": turns, "nextCursor": None}),
+            ])
+            with self.assertRaises(RuntimeError):
+                reader.read_thread_delta(THREAD_ID, {"turn_id": BASELINE_TURN, "item_hashes": {}},
+                    terminal_agent_id="turn:" + hashlib.sha256(NEW_TURN.encode()).hexdigest(),
+                    terminal_phase="completed", client_factory=factory_for(client))
 
 
 if __name__ == "__main__":

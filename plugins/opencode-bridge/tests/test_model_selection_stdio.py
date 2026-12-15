@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 ROOT = Path(__file__).parents[1]
-THREAD_ID = "019f9a58-1f22-7f63-bd1c-7c480dd3ea1d"
+THREAD_ID = "01a00000-0000-7000-8000-1f159f67708b"
 
 
 class ModelSelectionStdioTests(unittest.TestCase):

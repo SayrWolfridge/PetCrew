@@ -1,5 +1,14 @@
 # Event protocol
 
+## December 2026 additions
+
+The [status schema](../shared/schemas/agent-status.schema.json) accepts
+`idle` as a phase. Optional `input_attention.pending_count` counts outstanding
+input items (1 through 64). Optional `coordination` reports state and transport
+separately. For example, `return_pending` over `desktop_queue` means a result
+still needs pickup. A completed provider phase alone cannot prove acceptance.
+
+
 ## Goals
 
 - Represent Codex and OpenCode agents identically in the UI.
@@ -340,7 +349,7 @@ this bounded identity, not prompt text or transcript content.
 
 The Monitor pickup action copies an exact read request and opens the `navigation.kind=task` source
 task. It does not send a message, start a model, acknowledge the result, mark the Relay receipt
-delivered, or mutate provider state. Lisa pastes the request in that task; Codex reads the exact
+delivered, or mutate provider state. The user pastes the request in that task; Codex reads the exact
 receipt there. `Очистить всё` remains presentation-only and never retries or discards returns.
 Acceptance requires one eligible card to expose the action with exact identity; ineligible cards
 must not. A click must copy the exact request and open only the bound source task, with a visible

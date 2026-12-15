@@ -11,9 +11,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 import relay_providers as providers
 
-SOURCE = "019fd933-87b0-7d93-9666-bf02bf4f03d5"
-TARGET = "019fd3ed-cb16-7362-af22-cf341aa706d5"
-OTHER = "019fe6a7-09e3-75f0-a368-4eb18afd746e"
+SOURCE = "01a00000-0000-7000-8000-dc670399ebf7"
+TARGET = "01a00000-0000-7000-8000-bde56cf77467"
+OTHER = "01a00000-0000-7000-8000-6fa30b6bc173"
 
 
 class ProviderTests(unittest.TestCase):

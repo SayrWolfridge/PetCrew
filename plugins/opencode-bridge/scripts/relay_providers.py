@@ -49,6 +49,8 @@ def _lock(module, event):
 
 def _receipt_valid(module, binding, event):
     """Allow claimed WAL recovery, but only for the same exact receipt."""
+    if event["provider"] == "codex" and not module.native_proof_valid(binding, event):
+        return False
     completion = event["completion_id"]
     known = (completion in binding.get("attempted_completion_ids", [])
              or completion in binding.get("delivered_completion_ids", []))

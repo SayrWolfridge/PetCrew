@@ -5,11 +5,13 @@ import {
   elapsedWorkingLabel,
   filterAgentsByTeamStatus,
   groupAgentsByProject,
+  PHASE_LABELS,
   selectLiveAgents,
   selectUnreadSubagents,
   selectUnreadTerminalAgents,
   selectVisibleAgents,
   sortAgents,
+  teamCounts,
   teamMood,
   terminalTimeLabel,
 } from "./model";
@@ -212,14 +214,14 @@ describe("team presentation", () => {
   it("groups the list by project and puts projects needing attention first", () => {
     const agents: DemoAgent[] = [
       { ...baseAgent, agent_id: "petcrew-work", project: "PetCrew", phase: "working" },
-      { ...baseAgent, agent_id: "sayr-done", project: "Sayr", phase: "completed" },
-      { ...baseAgent, agent_id: "tribune-work", project: "Tribune", phase: "working" },
+      { ...baseAgent, agent_id: "remote-done", project: "Remote", phase: "completed" },
+      { ...baseAgent, agent_id: "studio-work", project: "Studio", phase: "working" },
       { ...baseAgent, agent_id: "petcrew-wait", project: "PetCrew", phase: "waiting_input" },
     ];
 
     const groups = groupAgentsByProject(agents);
 
-    expect(groups.map((group) => group.project)).toEqual(["PetCrew", "Tribune", "Sayr"]);
+    expect(groups.map((group) => group.project)).toEqual(["PetCrew", "Studio", "Remote"]);
     expect(groups[0].agents.map((agent) => agent.agent_id)).toEqual([
       "petcrew-work",
       "petcrew-wait",
@@ -269,6 +271,30 @@ describe("team presentation", () => {
 });
 
 describe("agent visibility", () => {
+  it("keeps terminal cards with confirmed pending input visible after acknowledgement and with history limit zero", () => {
+    const pending = { ...baseAgent, agent_id: "terminal-pending", phase: "completed" as const, unread: false, input_attention: { pending_count: 2 } };
+    const selection = selectVisibleAgents([pending], 0);
+    expect(selection.agents).toEqual([pending]);
+    expect(filterAgentsByTeamStatus([pending], "waiting")).toEqual([pending]);
+    expect(teamMood([pending])).toBe("attention");
+    expect(teamCounts([pending]).waiting).toBe(1);
+  });
+
+  it("keeps current execution phase separate from an asynchronous question and preserves legacy and sync states", () => {
+    const active = { ...baseAgent, phase: "working" as const, input_attention: { pending_count: 1 } };
+    expect(active.phase).toBe("working");
+    expect(filterAgentsByTeamStatus([active], "working")).toEqual([active]);
+    expect(filterAgentsByTeamStatus([active], "waiting")).toEqual([active]);
+    expect(filterAgentsByTeamStatus([{ ...baseAgent }], "waiting")).toEqual([]);
+    expect(filterAgentsByTeamStatus([{ ...baseAgent, phase: "waiting_input" }], "waiting")).toHaveLength(1);
+  });
+
+  it("ignores malformed pending counts beyond the contract range", () => {
+    const invalid = { ...baseAgent, phase: "completed" as const, input_attention: { pending_count: 65 } };
+    expect(selectVisibleAgents([invalid], 0).agents).toEqual([]);
+    expect(filterAgentsByTeamStatus([invalid], "waiting")).toEqual([]);
+  });
+
   it("excludes simulator cards from the live source", () => {
     const simulator = { ...baseAgent, agent_id: "demo", provider: "simulator" as const };
 
@@ -355,5 +381,52 @@ describe("bulk acknowledgement targets", () => {
     ];
 
     expect(selectUnreadSubagents(agents).map((agent) => agent.agent_id)).toEqual(["child-done"]);
+  });
+});
+
+describe("idle phase", () => {
+  it("labels idle as Приостановлено", () => {
+    expect(PHASE_LABELS.idle).toBe("Приостановлено");
+  });
+
+  it("excludes idle agents from team counters and aggregate mood", () => {
+    const idle: DemoAgent = { ...baseAgent, agent_id: "idle", phase: "idle" };
+    const working: DemoAgent = { ...baseAgent, agent_id: "work", phase: "working" };
+
+    expect(teamCounts([idle, working])).toEqual({ working: 1, waiting: 0, done: 0, blocked: 0 });
+    expect(teamCounts([idle])).toEqual({ working: 0, waiting: 0, done: 0, blocked: 0 });
+    expect(teamMood([idle])).toBe("idle");
+    expect(teamMood([idle, working])).toBe("working");
+  });
+
+  it("keeps idle agents out of every team status filter", () => {
+    const agents: DemoAgent[] = [{ ...baseAgent, agent_id: "idle", phase: "idle" }];
+
+    expect(filterAgentsByTeamStatus(agents, "working")).toEqual([]);
+    expect(filterAgentsByTeamStatus(agents, "waiting")).toEqual([]);
+    expect(filterAgentsByTeamStatus(agents, "done")).toEqual([]);
+    expect(filterAgentsByTeamStatus(agents, "blocked")).toEqual([]);
+  });
+
+  it("keeps an idle card visible and reuses the same card when the root returns to working", () => {
+    const idleCard: DemoAgent = {
+      ...baseAgent,
+      key: "opencode:session:idle-root",
+      agent_id: "root:idle-root",
+      phase: "idle",
+      current_action: "Сессия приостановлена в OpenCode",
+    };
+    const selection = selectVisibleAgents([idleCard], 0);
+    expect(selection.agents.map((agent) => agent.key)).toEqual(["opencode:session:idle-root"]);
+    expect(selection.overflowCount).toBe(0);
+
+    const resumed: DemoAgent = {
+      ...idleCard,
+      phase: "working",
+      current_action: "Работает над задачей",
+    };
+    const next = selectVisibleAgents([resumed], 0);
+    expect(next.agents.map((agent) => agent.key)).toEqual(["opencode:session:idle-root"]);
+    expect(next.agents[0].phase).toBe("working");
   });
 });

@@ -21,8 +21,8 @@ sys.modules[SPEC.name] = relay
 SPEC.loader.exec_module(relay)
 
 
-THREAD_ID = "019f9a58-1f22-7f63-bd1c-7c480dd3ea1d"
-OTHER_THREAD_ID = "019f7fc8-2037-7b70-8dcd-b4439ed953e9"
+THREAD_ID = "01a00000-0000-7000-8000-1f159f67708b"
+OTHER_THREAD_ID = "01a00000-0000-7000-8000-d8f0fe6bd2c0"
 
 
 def completion(binding, cursor, *, completed_at=None, completion_id=None):

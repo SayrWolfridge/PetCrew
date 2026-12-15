@@ -33,9 +33,9 @@ journal_module = _load("return_journal", "return_journal.py")
 relay = _load("opencode_relay", "opencode_relay.py")
 codex = _load("codex_relay", "codex_relay.py")
 
-SOURCE_THREAD_ID = "019fd3ed-cb16-7362-af22-cf341aa706d5"
-OTHER_SOURCE_THREAD_ID = "019fe6a7-09e3-75f0-a368-4eb18afd746e"
-TARGET_THREAD_ID = "019f9a58-1f22-7f63-bd1c-7c480dd3ea1d"
+SOURCE_THREAD_ID = "01a00000-0000-7000-8000-bde56cf77467"
+OTHER_SOURCE_THREAD_ID = "01a00000-0000-7000-8000-6fa30b6bc173"
+TARGET_THREAD_ID = "01a00000-0000-7000-8000-1f159f67708b"
 COMPLETION_ID_1 = "completion:" + "a" * 64
 COMPLETION_ID_2 = "completion:" + "b" * 64
 COMPLETION_ID_3 = "completion:" + "c" * 64
@@ -406,9 +406,12 @@ class DispatcherTests(unittest.TestCase):
         payload = published[-1]["payload"]
         self.assertEqual(payload["phase"], "queued")
         self.assertIsNone(payload["result"])
-        self.assertIn("результат сохранён", payload["current_action"])
+        self.assertIn("Автопередача остановилась до запуска хода",
+                      payload["current_action"])
+        self.assertIn("откройте задачу Codex", payload["task"]["title"])
         self.assertNotIn("текущего хода", payload["current_action"])
-        self.assertEqual(payload["task"]["title"], payload["current_action"])
+        self.assertIn("забери сохранённый возврат Codex",
+                      payload["current_action"])
 
     def test_stderr_busy_refusal_keeps_record_waiting(self) -> None:
         """Real subprocess writes busy phrase to stderr; dispatcher keeps WAITING."""
@@ -556,6 +559,61 @@ class DispatcherTests(unittest.TestCase):
         active = new_journal.get_active_for_source(SOURCE_THREAD_ID)
         self.assertEqual(len(active), 1)
         self.assertEqual(active[0].lifecycle, journal_module.WAITING)
+
+    def test_reconnect_restores_only_missing_relay_navigation_without_delivery(self) -> None:
+        record = self._journal.intake(
+            "codex", SOURCE_THREAD_ID, COMPLETION_ID_1, BINDING_GEN
+        )
+        self._journal.transition(record.job_id, journal_module.WAITING,
+                                 error_class="unstarted_busy")
+        self._journal.mark_bookkeeping(record.job_id, claimed=True)
+        events = []
+        def publish(event):
+            events.append(event)
+            return 202, ""
+        def forbidden_runner(*_args):
+            self.fail("navigation recovery must not start a model")
+        dispatcher = journal_module.ReturnDispatcher(
+            self._journal, runner=forbidden_runner, publisher=publish
+        )
+        dispatcher.publish_pending()
+        events.clear()
+        original_sequence = record.sequence
+        original_updated_at = record.updated_at
+        card = {
+            "provider": "codex",
+            "project": "Relay Return",
+            "session_id": journal_module.relay_session_id(SOURCE_THREAD_ID),
+            "agent_id": journal_module.relay_agent_id(SOURCE_THREAD_ID),
+            "last_sequence": original_sequence,
+            "navigation": None,
+        }
+        self.assertEqual(dispatcher.restore_missing_navigation({"agents": []}), 0)
+        self.assertEqual(
+            dispatcher.restore_missing_navigation(
+                {"agents": [dict(card, last_sequence=original_sequence + 1)]}
+            ), 0
+        )
+        self.assertEqual(dispatcher.restore_missing_navigation({"agents": [card]}), 1)
+        self.assertEqual(len(events), 1)
+        refreshed = self._journal.get_record(record.job_id)
+        self.assertEqual(refreshed.lifecycle, journal_module.WAITING)
+        self.assertEqual(refreshed.error_class, "unstarted_busy")
+        self.assertTrue(refreshed.claimed)
+        self.assertFalse(refreshed.bookkeeping_closed)
+        self.assertEqual(refreshed.updated_at, original_updated_at)
+        self.assertEqual(refreshed.sequence, original_sequence + 1)
+        event = events[0]
+        self.assertEqual(event["sequence"], refreshed.sequence)
+        self.assertEqual(event["payload"]["navigation"]["target"], SOURCE_THREAD_ID)
+        self.assertEqual(event["payload"]["phase"], "queued")
+        self.assertIn("откройте задачу Codex", event["payload"]["task"]["title"])
+        self.assertIn("забери сохранённый возврат Codex",
+                      event["payload"]["current_action"])
+        card["navigation"] = event["payload"]["navigation"]
+        card["last_sequence"] = refreshed.sequence
+        self.assertEqual(dispatcher.restore_missing_navigation({"agents": [card]}), 0)
+        self.assertEqual(len(events), 1)
 
     def test_exit_before_start_becomes_failed(self) -> None:
         def runner(command, workspace, on_started):
@@ -890,7 +948,7 @@ class ProductionEntrypointTests(unittest.TestCase):
             "session_id": "ses_test_ep",
             "completion_id": COMPLETION_ID_1,
             "phase": "completed",
-            "workspace": binding["workspace"],
+            "workspace": self._tmpdir,
         })
         self.assertEqual(
             pickup_events[0]["payload"]["navigation"]["target"],

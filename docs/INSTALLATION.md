@@ -90,6 +90,8 @@ configuration to conceal a failed standard installation route.
 
 ## Bridge and Relay
 
+See [the current transport and account prerequisites](../plugins/opencode-bridge/README.md).
+
 The repository source candidate is `plugins/opencode-bridge/`. It is distinct
 from every installed plugin cache and from the machine-local services and state
 that run it. Editing or testing this directory does not deploy it.

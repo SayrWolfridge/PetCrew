@@ -104,7 +104,8 @@ transcripts, environment variables, approval decisions, file contents, paths, to
 
 ## Explicit semantic reporter
 
-The optional local MCP server exposes one tool: `petcrew_report_status`.
+The optional reporter exposes `petcrew_report_status` on the shared authenticated
+Reader at `http://127.0.0.1:4099/petcrew/mcp`. Lifecycle hooks remain separate.
 
 Automatic hooks are the primary live channel and require no model tool calls. A generic PetCrew
 mention, ordinary turn, tool call, or multi-step task must not invoke the semantic reporter. The

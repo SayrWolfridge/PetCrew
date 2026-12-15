@@ -65,12 +65,31 @@ function authorizedHeaders(connection: HubConnection) {
   return { Authorization: `Bearer ${connection.token}` };
 }
 
-export async function getHubSnapshot(connection: HubConnection) {
-  const response = await fetch(`${connection.endpoint}/v1/snapshot`, {
-    headers: authorizedHeaders(connection),
-  });
-  if (!response.ok) throw new Error(`hub_snapshot_http_${response.status}`);
-  return (await response.json()) as HubSnapshot;
+export async function getHubSnapshot(connection: HubConnection, signal?: AbortSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const abortFromParent = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abortFromParent();
+  else signal?.addEventListener("abort", abortFromParent, { once: true });
+  const timeout = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("snapshot timeout", "TimeoutError"));
+  }, 5000);
+
+  try {
+    const response = await fetch(`${connection.endpoint}/v1/snapshot`, {
+      headers: authorizedHeaders(connection),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`hub_snapshot_http_${response.status}`);
+    return (await response.json()) as HubSnapshot;
+  } catch (error) {
+    if (timedOut) throw new Error("hub_snapshot_timeout");
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
+    signal?.removeEventListener("abort", abortFromParent);
+  }
 }
 
 function snapshotsFromSseChunk(
@@ -95,17 +114,30 @@ function snapshotsFromSseChunk(
   return { remainder, revision };
 }
 
-export async function subscribeToHub(
-  connection: HubConnection,
-  initialRevision: number,
+export type HubConnectionStatus = "connecting" | "online";
+
+export function subscribeToHub(
+  onConnection: (connection: HubConnection) => void,
   listener: (snapshot: HubSnapshot) => void,
+  onStatus: (status: HubConnectionStatus) => void,
 ) {
   const controller = new AbortController();
-  let revision = initialRevision;
 
   void (async () => {
     while (!controller.signal.aborted) {
       try {
+        onStatus("connecting");
+        const connection = await getHubConnection();
+        const snapshot = await getHubSnapshot(connection, controller.signal);
+        if (controller.signal.aborted) break;
+
+        // A full snapshot is the cursor boundary for this connection. This also
+        // handles Core restarts whose new listener has a lower revision number.
+        let revision = snapshot.revision;
+        onConnection(connection);
+        listener(snapshot);
+        onStatus("online");
+
         const response = await fetch(
           `${connection.endpoint}/v1/snapshots/stream?after=${revision}`,
           {
@@ -117,21 +149,44 @@ export async function subscribeToHub(
           throw new Error(`hub_snapshot_stream_http_${response.status}`);
         }
         const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (!controller.signal.aborted) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const parsed = snapshotsFromSseChunk(buffer, listener);
-          buffer = parsed.remainder;
-          revision = Math.max(revision, parsed.revision ?? revision);
+        try {
+          const decoder = new TextDecoder();
+          let buffer = "";
+          while (!controller.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const parsed = snapshotsFromSseChunk(buffer, listener);
+            buffer = parsed.remainder;
+            revision = Math.max(revision, parsed.revision ?? revision);
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // The stream can already be errored or cancelled during teardown.
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // A failed read may already have released the stream lock.
+          }
         }
       } catch (error) {
         if (controller.signal.aborted) break;
         console.error("Поток снимков PetCrew временно недоступен", error);
       }
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1000));
+      if (controller.signal.aborted) break;
+      onStatus("connecting");
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          window.clearTimeout(timer);
+          controller.signal.removeEventListener("abort", finish);
+          resolve();
+        };
+        const timer = window.setTimeout(finish, 1000);
+        controller.signal.addEventListener("abort", finish, { once: true });
+      });
     }
   })();
 
@@ -191,6 +246,7 @@ export interface CodexRestartResult {
 }
 
 export interface CodexPressureResult {
+  rpc_request_evidence?: import("./codex-request-guidance").RequestTraceProjection;
   desktop_pid: number;
   app_server_pid: number;
   descendant_count: number;
@@ -202,6 +258,19 @@ export interface CodexPressureResult {
   tool_app_server_count: number;
   orphan_tool_app_server_count: number;
   orphan_tool_app_server_pids: number[];
+  inspected_at?: string;
+  diagnostic_evidence?: {
+    status: "available" | "missing" | "unreadable" | "oversized" | "partial" | "generation_unknown";
+    latest_event_at: string | null;
+    last_failure: { code: string; occurred_at: string } | null;
+  };
+  rpc_response_evidence?: {
+    status: "recent_response" | "stale_response" | "unknown";
+    source_status: "available" | "missing" | "unreadable" | "partial" | "generation_unknown";
+    last_response_at: string | null;
+    last_method: string | null;
+    age_seconds: number | null;
+  };
 }
 
 export function inspectCodexPressure() {
@@ -219,6 +288,20 @@ export function cleanupOrphanToolAppServers() {
 
 export function restartCodexDesktop() {
   return invoke<CodexRestartResult>("restart_codex_desktop");
+}
+
+export interface AuthRecoveryResult {
+  status: "healthy" | "evidence_incomplete" | "replacement_auth_confirmed" | "replacement_awaiting_auth" | "replacement_missing" | "awaiting_user_message" | "desktop_identity_changed";
+  desktop_pid: number | null;
+  previous_server_pid: number | null;
+  replacement_server_pid: number | null;
+  snapshot_path: string | null;
+  remaining_tool_descendants: number | null;
+  detail: string;
+}
+
+export function recoverCodexAuth() {
+  return invoke<AuthRecoveryResult>("recover_codex_auth");
 }
 
 export async function sendHubEvent(connection: HubConnection, event: AgentEventEnvelope) {

@@ -9,7 +9,20 @@ expose a security boundary may use the public bug-report form.
 
 ## Default posture
 
-PetCrew begins as a read-only, local-only observer. Convenience must not weaken Codex or OpenCode approval boundaries.
+Browser demonstration uses synthetic fixtures. Live mode can read local task
+metadata, project summaries and provider history to match receipts. Keep the
+local data directory private. Exact result reads and delegated prompts may
+contain task content. Never commit journals, logs, diagnostics or screenshots
+from live work. Acknowledging a card cannot grant provider permissions.
+
+Native account tools may query provider APIs. Local session storage for the
+optional Xiaomi connection uses Windows DPAPI. Manual model calls can consume
+quota. Windows recovery commands can interrupt tasks and require an operator
+to check ownership and pending work. Review each activation separately.
+
+Bridge MCP uses a per-install bearer secret on loopback. Keep the secret out of
+source files and logs. A registered OpenCode V2 child uses separate native auth.
+The public readiness endpoint exposes only service and protocol status.
 
 ## Live configuration
 

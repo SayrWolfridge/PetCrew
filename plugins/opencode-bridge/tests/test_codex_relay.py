@@ -29,16 +29,16 @@ codex = _load("codex_relay", "codex_relay.py")
 relay = _load("opencode_relay", "opencode_relay.py")
 
 
-TARGET_THREAD_ID = "019fd3ed-cb16-7362-af22-cf341aa706d5"
-SOURCE_THREAD_ID = "019fd933-87b0-7d93-9666-bf02bf4f03d5"
-OTHER_SOURCE_THREAD_ID = "019fe6a7-09e3-75f0-a368-4eb18afd746e"
-BASELINE_TURN_ID = "019fecdb-6d14-7972-a192-a56c38193837"
+TARGET_THREAD_ID = "01a00000-0000-7000-8000-bde56cf77467"
+SOURCE_THREAD_ID = "01a00000-0000-7000-8000-dc670399ebf7"
+OTHER_SOURCE_THREAD_ID = "01a00000-0000-7000-8000-6fa30b6bc173"
+BASELINE_TURN_ID = "01a00000-0000-7000-8000-bcac43905ade"
 BASELINE_ANCHOR = {
     "turn_id": BASELINE_TURN_ID,
     "item_hashes": {"item-before-send": "a" * 64},
 }
 CURRENT_ANCHOR = {
-    "turn_id": "019fecdb-6d14-7972-a192-a56c38193838",
+    "turn_id": "01a00000-0000-7000-8000-668515782153",
     "item_hashes": {"item-after-send": "b" * 64},
 }
 
@@ -120,7 +120,9 @@ class CodexRelayTests(unittest.TestCase):
         self.assertEqual(result, "resumed")
         self.assertEqual(captured[0][0][0:4], ["codex", "exec", "resume", SOURCE_THREAD_ID])
         self.assertIn(TARGET_THREAD_ID, captured[0][0][4])
+        self.assertIn(SOURCE_THREAD_ID, captured[0][0][4])
         self.assertIn("codex_read_return", captured[0][0][4])
+        self.assertIn("codex_accept_return", captured[0][0][4])
         self.assertNotIn("codex_app__wait_threads", captured[0][0][4])
         self.assertNotIn("latest assistant", captured[0][0][4].lower())
         self.assertEqual(captured[0][1], str(Path(workspace).resolve()))

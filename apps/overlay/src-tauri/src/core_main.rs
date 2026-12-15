@@ -1,6 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--petcrew-card-contract-check")
+    {
+        if args.len() != 2 {
+            std::process::exit(2)
+        }
+        std::process::exit(petcrew_lib::run_card_contract_check_only(
+            "core",
+            include_bytes!("core_main.rs"),
+        ));
+    }
     let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
         eprintln!("PetCrew Core: LOCALAPPDATA is unavailable");
         std::process::exit(1);

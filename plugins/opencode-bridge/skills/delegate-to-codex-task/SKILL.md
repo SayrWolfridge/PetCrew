@@ -8,7 +8,7 @@ description: Send an authorized one-way notice to an existing Codex task, or del
 Use the existing Codex task tools for messages. Use PetCrew Relay only when the user needs a
 durable event-driven return. Never replace return delivery with a heartbeat or repeated waits.
 
-## Select the delivery mode (Lisa, 2026-09-26)
+## Select the delivery mode
 
 - A one-way notice shares a fact, reminder, or accepted artifact without requiring a result here.
   Requests such as `просто скажи`, `уведоми`, or `передай, что сделали релиз и его надо не потерять`

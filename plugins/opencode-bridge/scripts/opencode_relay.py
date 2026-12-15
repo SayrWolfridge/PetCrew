@@ -30,6 +30,33 @@ HEX_SECRET_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
 RECONNECT_SECONDS = 5.0
 MAX_COMPLETION_RECEIPTS = 512
 MAX_PENDING_RESULT_READY = 512
+_COMPLETION_DIAG_RESULTS = {
+    "invalid", "unrouted", "stale", "pickup_ready", "queued", "resumed",
+    "failed", "waiting", "none", "retry", "quota_fallback_admitted",
+}
+_COMPLETION_DIAG_PROVIDERS = {"codex", "opencode"}
+_COMPLETION_DIAG_RUNTIME_REASONS = {
+    "relay_capacity", "journal_unreadable", "journal_identity_mismatch",
+    "source_wake_invalid", "source_wake_identity_mismatch", "relay_scan_capacity",
+    "relay_source_capacity", "relay_global_capacity", "unknown_return",
+    "pickup_receipt_missing", "pickup_receipt_ineligible", "pickup_binding_or_token_stale",
+    "source_pickup_integrity_error", "source_receipt_not_observed", "source_wake_absent",
+    "invalid_return_transition",
+}
+_NATIVE_CAPABILITY_GAP_REASONS = {
+    "native_baseline_unavailable", "native_anchor_unavailable",
+    "native_anchor_identity", "native_anchor_deadline", "native_anchor_store",
+    "native_anchor_producer", "native_anchor_rollout", "native_anchor_metadata",
+    "native_anchor_projection", "native_anchor_turn", "native_anchor_item_limit",
+    "native_anchor_item", "native_anchor_store_location",
+    "native_start_consumer_mismatch", "native_start_identity_invalid",
+    "native_start_session_mismatch", "native_start_id_mismatch",
+    "native_start_metadata_invalid", "native_start_deadline_or_cursor_invalid",
+    "native_start_workspace_invalid", "native_start_existing_binding_conflict",
+    "native_start_expired_before_anchor", "native_start_anchor_rejected",
+    "native_start_expired_before_ack", "native_start_ack_unavailable",
+    "native_start_existing_proof_unavailable", "native_start_internal_rejection",
+}
 
 
 def _local_app_data() -> Path:
@@ -184,6 +211,10 @@ def _read_binding(opaque_session_id: str) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return _legacy_route_as_binding(route, opaque_session_id)
+
+
+def read_session_binding(raw_session_id: str) -> dict[str, Any] | None:
+    return _read_binding(_opaque_session_id(raw_session_id))
 
 
 def register_binding(
@@ -421,6 +452,37 @@ def _append_log(event: str, **fields: Any) -> None:
     }
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(safe, ensure_ascii=True, separators=(",", ":")) + "\n")
+
+
+def _completion_diagnostic_identity(record: Any) -> dict[str, Any]:
+    if not isinstance(record, dict):
+        return {}
+    cursor = record.get("cursor")
+    provider = record.get("provider")
+    completion_id = record.get("completion_id")
+    if (type(cursor) is not int or cursor < 0
+            or cursor > 9223372036854775807
+            or type(provider) is not str or provider not in _COMPLETION_DIAG_PROVIDERS
+            or type(completion_id) is not str
+            or re.fullmatch(r"completion:[0-9a-f]{64}", completion_id) is None):
+        return {}
+    return {
+        "cursor": cursor,
+        "provider": provider,
+        "completion_digest": hashlib.sha256(completion_id.encode("ascii")).hexdigest(),
+    }
+
+
+def _completion_diagnostic_log(event: str, **fields: Any) -> None:
+    try:
+        _append_log(event, **fields)
+    except Exception:
+        pass
+
+
+def _completion_error_class(error: Exception) -> str:
+    name = type(error).__name__
+    return name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "other"
 
 
 def _safe_project_name(workspace: str) -> str:
@@ -661,7 +723,51 @@ def process_completion(
 
 def process_completion_record(record: Any) -> str:
     from return_journal import production_dispatcher
+    # A provider change can incur charges. Require local opt-in for this installation.
+    if os.environ.get("PETCREW_ALLOW_GO_FALLBACK") == "1" and _try_quota_fallback(record):
+        return "quota_fallback_admitted"
     return production_dispatcher().process_event(record)
+
+
+_QUOTA_LOCKS = tuple(threading.Lock() for _ in range(32))
+
+
+def _try_quota_fallback(record: Any) -> bool:
+    if (not isinstance(record, dict) or record.get("provider") != "opencode"
+            or record.get("phase") != "failed"
+            or OPAQUE_SESSION_PATTERN.fullmatch(str(record.get("session_id"))) is None):
+        return False
+    import opencode_bridge as bridge
+    from opencode_quota_fallback import recover
+
+    if not bridge.EXTERNAL_SERVER_MODE or bridge.EXTERNAL_NATIVE_PASSWORD is None:
+        return False
+    deadline = time.monotonic() + 8
+    checked = False
+
+    def request(method, path, body=None):
+        nonlocal checked
+        if not checked:
+            if bridge.ensure_server().get("api_major") != 2:
+                raise RuntimeError("Native OpenCode V2 is required")
+            checked = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("quota fallback request budget exhausted")
+        return bridge._raw_http_request(method, path, body=body, timeout=min(remaining, 2), max_bytes=4 * 1024 * 1024)
+
+    session_key = record["session_id"]
+    try:
+        with _QUOTA_LOCKS[int(session_key[-2:], 16) % len(_QUOTA_LOCKS)]:
+            recovered = recover(record, binding=lambda: _read_binding(session_key),
+                current=_completion_is_current, now=datetime.now(timezone.utc), request=request,
+                completion_id=bridge._terminal_completion_id, state_dir=relay_dir())
+        if recovered:
+            _append_log("quota_fallback_admitted", cursor=record["cursor"])
+        return recovered
+    except Exception as error:
+        _append_log("quota_fallback_unconfirmed", error=type(error).__name__)
+        return False
 
 
 def process_completion_with_journal(record: Any, *, runner=None, command_prefix=None,
@@ -739,6 +845,7 @@ class _CompletionDispatcher:
         handler: Callable[[Any], str] = process_completion_record,
         cursor_writer: Callable[[int], None] = _write_cursor,
         max_workers: int = 4,
+        statistics_runtime=None,
     ) -> None:
         self._handler = handler
         self._cursor_writer = cursor_writer
@@ -749,24 +856,96 @@ class _CompletionDispatcher:
         self._lock = threading.Lock()
         self._pending: list[dict[str, Any]] = []
         self._cursor_blocked = False
+        self._statistics_runtime = statistics_runtime
 
     def submit(self, record: Any) -> None:
         cursor = record.get("cursor") if isinstance(record, dict) else None
-        item = {"cursor": cursor, "done": False, "result": None}
+        identity = _completion_diagnostic_identity(record)
+        received_at = time.monotonic()
+        item = {"cursor": cursor, "done": False, "result": None,
+                "diag_identity": identity, "diag_received_at": received_at}
         with self._lock:
             self._pending.append(item)
-        future = self._executor.submit(self._handler, record)
+        if identity:
+            _completion_diagnostic_log("completion_received", **identity)
+
+        def handle() -> str:
+            started_at = time.monotonic()
+            item["diag_started_at"] = started_at
+            queue_delay_ms = max(0, round((started_at - received_at) * 1000))
+            if identity:
+                _completion_diagnostic_log(
+                    "completion_worker_started", **identity,
+                    queue_delay_ms=min(600000, queue_delay_ms),
+                    queue_delay_capped=queue_delay_ms > 600000,
+                )
+            try:
+                result = self._handler(record)
+            finally:
+                if self._statistics_runtime is not None:
+                    try:
+                        self._statistics_runtime.on_terminal(record)
+                    except Exception:
+                        _append_log("statistics_callback_failed", reason="terminal_callback")
+            return result
+
+        future = self._executor.submit(handle)
         future.add_done_callback(lambda completed: self._finish(item, completed))
 
+    def submit_statistics_available(self) -> None:
+        if self._statistics_runtime is None:
+            return
+        def reconcile():
+            try:
+                self._statistics_runtime.on_runtime_available()
+            except Exception:
+                _append_log("statistics_callback_failed", reason="runtime_callback")
+        self._executor.submit(reconcile)
+
+    def submit_native(self, record: Any, consumer: dict, connection: tuple[str, str], *, anchor_reader=None) -> None:
+        # Reuse this Relay's existing pool. Native reader work cannot stall SSE
+        # receipt intake or allocate another transport/service/model route.
+        queued_at = time.monotonic()
+        future = self._executor.submit(_native_stream_event, "native_start", record,
+                                        dict(consumer), connection, anchor_reader=anchor_reader,
+                                        queued_at=queued_at)
+        def finished(result):
+            try:
+                result.result()
+            except Exception:
+                _append_log("native_capability_gap", reason="native_enrollment_failed")
+        future.add_done_callback(finished)
+
     def _finish(self, item: dict[str, Any], future: Future[str]) -> None:
+        error: Exception | None = None
         try:
             result = future.result()
-        except Exception as error:
+        except Exception as caught:
+            error = caught
             result = "retry"
-            _append_log(
+            _completion_diagnostic_log(
                 "completion_handler_exception",
-                error=type(error).__name__,
+                error=_completion_error_class(error),
             )
+        identity = item.get("diag_identity") or {}
+        started_at = item.get("diag_started_at")
+        if identity and isinstance(started_at, (int, float)):
+            elapsed_ms = max(0, round((time.monotonic() - started_at) * 1000))
+            safe_result = result if isinstance(result, str) and result in _COMPLETION_DIAG_RESULTS else "other"
+            fields: dict[str, Any] = {
+                **identity,
+                "elapsed_ms": min(600000, elapsed_ms),
+                "elapsed_capped": elapsed_ms > 600000,
+                "result": safe_result,
+            }
+            if error is not None:
+                fields["error_class"] = _completion_error_class(error)
+                if isinstance(error, RuntimeError):
+                    args = error.args
+                    reason = args[0] if len(args) == 1 and type(args[0]) is str else None
+                    if reason in _COMPLETION_DIAG_RUNTIME_REASONS:
+                        fields["reason"] = reason
+            _completion_diagnostic_log("completion_worker_finished", **fields)
         with self._lock:
             item["done"] = True
             item["result"] = result
@@ -778,22 +957,96 @@ class _CompletionDispatcher:
                 if isinstance(cursor, int) and not self._cursor_blocked:
                     self._cursor_writer(cursor)
                 if completed["result"] == "failed":
-                    _append_log("completion_handled_with_failure")
+                    _completion_diagnostic_log("completion_handled_with_failure")
 
     def close(self) -> None:
         self._executor.shutdown(wait=True)
 
 
-def _stream_once(stop_event: threading.Event) -> None:
+def _native_http(path: str, payload: dict | None = None, credential: str | None = None,
+                 *, connection: tuple[str, str] | None = None, timeout: float = .25) -> dict:
+    endpoint, secret = connection or _petcrew_discover()
+    headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+    if credential is not None:
+        headers["X-PetCrew-Native-Consumer"] = credential
+    data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if data is not None and len(data) > 4096:
+        raise ValueError("native payload exceeds limit")
+    request = urllib.request.Request(endpoint + path, data=data, headers=headers,
+                                     method="GET" if data is None else "POST")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(4097)
+        if response.status != 200 or len(raw) > 4096:
+            raise ValueError("native response invalid")
+        result = json.loads(raw)
+    if not isinstance(result, dict):
+        raise ValueError("native response invalid")
+    return result
+
+
+def _native_stream_event(event_name: str, record: Any, consumer: dict | None,
+                         connection: tuple[str, str], *, anchor_reader=None,
+                         queued_at: float | None = None) -> dict | None:
+    if event_name == "native_consumer":
+        if (isinstance(record, dict) and record.get("schema_version") == 1
+                and record.get("capability") == "codex_native_start_v1"
+                and isinstance(record.get("consumer_credential"), str)
+                and re.fullmatch("[0-9a-f]{64}", record["consumer_credential"])
+                and re.fullmatch("[0-9a-f]{32}", str(record.get("consumer_lease_id", "")))
+                and re.fullmatch("[0-9a-f]{32}", str(record.get("core_epoch", "")))):
+            return record
+        return None
+    if event_name == "native_start" and consumer is not None:
+        import codex_relay
+        handler_started = time.monotonic()
+        started = queued_at if isinstance(queued_at, (int, float)) else handler_started
+        queue_delay_ms = max(0, round((handler_started - started) * 1000))
+        start_id = record.get("start_id") if isinstance(record, dict) else None
+        if not isinstance(start_id, str) or re.fullmatch(r"[0-9a-f]{64}", start_id) is None:
+            start_id = None
+        reported = False
+
+        def report_gap(reason: str) -> None:
+            nonlocal reported
+            if reported:
+                return
+            reported = True
+            safe_reason = reason if reason in _NATIVE_CAPABILITY_GAP_REASONS else "native_start_rejected"
+            elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+            fields = {"reason": safe_reason,
+                      "elapsed_ms": min(60000, elapsed_ms),
+                      "elapsed_capped": elapsed_ms > 60000,
+                      "queue_delay_ms": min(60000, queue_delay_ms),
+                      "queue_delay_capped": queue_delay_ms > 60000}
+            if start_id is not None:
+                fields["start_id"] = start_id
+            try:
+                _append_log("native_capability_gap", **fields)
+            except Exception:
+                pass
+        try:
+            codex_relay.enroll_native(record, consumer,
+                ack_sender=lambda p: _native_http("/v1/codex/native-start/ack", p,
+                                                  consumer["consumer_credential"], connection=connection),
+                readback=lambda key: _native_http("/v1/codex/native-start/" + key, connection=connection),
+                anchor_reader=anchor_reader, gap_reporter=report_gap)
+        except codex_relay.NativeCapabilityGap as error:
+            reason = str(error)
+            report_gap(reason if reason in _NATIVE_CAPABILITY_GAP_REASONS else "native_start_rejected")
+    return consumer
+
+
+def _stream_once(stop_event: threading.Event, *, native_anchor_reader=None, statistics_runtime=None) -> None:
     endpoint, secret = _petcrew_discover()
     _flush_pending_result_ready(endpoint, secret)
     cursor = _read_cursor()
     path = "/v1/completions/stream?" + urllib.parse.urlencode({"after": cursor})
     request = urllib.request.Request(
         endpoint + path,
-        headers={"Authorization": f"Bearer {secret}", "Accept": "text/event-stream"},
+        headers={"Authorization": f"Bearer {secret}", "Accept": "text/event-stream", "X-PetCrew-Native-Return": "1"},
     )
-    dispatcher = _CompletionDispatcher()
+    dispatcher = (_CompletionDispatcher() if statistics_runtime is None else
+                  _CompletionDispatcher(statistics_runtime=statistics_runtime))
     from return_journal import production_dispatcher
     engine = production_dispatcher()
     # Recovery restores durable state and replays presentation only. A transport
@@ -801,8 +1054,22 @@ def _stream_once(stop_event: threading.Event) -> None:
     # never launch retained work. The exact source terminal event is the sole
     # event-driven trigger for draining WAITING receipts.
     engine.recover()
+    # Core deliberately omits navigation from its cache. Restore only the
+    # visible link for an existing card; never drain its model return here.
+    snapshot_request = urllib.request.Request(
+        endpoint + "/v1/snapshot",
+        headers={"Authorization": f"Bearer {secret}"},
+    )
+    try:
+        with urllib.request.urlopen(snapshot_request, timeout=5) as snapshot_response:
+            snapshot = json.load(snapshot_response)
+    except (OSError, ValueError, TypeError):
+        snapshot = None
+    engine.restore_missing_navigation(snapshot)
     try:
         with urllib.request.urlopen(request, timeout=65) as response:
+            dispatcher.submit_statistics_available()
+            consumer = None
             event_name = ""
             data_lines: list[str] = []
             while not stop_event.is_set():
@@ -814,12 +1081,17 @@ def _stream_once(stop_event: threading.Event) -> None:
                     return
                 line = raw_line.decode("utf-8", errors="strict").rstrip("\r\n")
                 if line == "":
-                    if event_name == "completion" and data_lines:
+                    if event_name in {"completion", "native_consumer", "native_start"} and data_lines:
                         try:
                             record = json.loads("\n".join(data_lines))
                         except ValueError:
                             record = None
-                        dispatcher.submit(record)
+                        if event_name == "completion":
+                            dispatcher.submit(record)
+                        elif event_name == "native_start" and consumer is not None:
+                            dispatcher.submit_native(record, consumer, (endpoint, secret), anchor_reader=native_anchor_reader)
+                        else:
+                            consumer = _native_stream_event(event_name, record, consumer, (endpoint, secret), anchor_reader=native_anchor_reader)
                     event_name = ""
                     data_lines = []
                 elif line.startswith("event:"):
@@ -830,10 +1102,13 @@ def _stream_once(stop_event: threading.Event) -> None:
         dispatcher.close()
 
 
-def run_relay_forever(stop_event: threading.Event) -> None:
+def run_relay_forever(stop_event: threading.Event, *, native_anchor_reader=None, statistics_runtime=None) -> None:
     while not stop_event.is_set():
         try:
-            _stream_once(stop_event)
+            options = {"native_anchor_reader": native_anchor_reader}
+            if statistics_runtime is not None:
+                options["statistics_runtime"] = statistics_runtime
+            _stream_once(stop_event, **options)
         except (OSError, ValueError, RuntimeError, urllib.error.URLError):
             pass
         stop_event.wait(RECONNECT_SECONDS)

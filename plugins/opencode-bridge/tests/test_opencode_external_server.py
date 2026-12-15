@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import base64
 import importlib.util
 import json
 import sys
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -23,47 +21,30 @@ SPEC.loader.exec_module(server_module)
 
 
 class OpenCodeExternalServerTests(unittest.TestCase):
-    def test_health_probe_requires_authenticated_contract(self) -> None:
-        response = mock.MagicMock()
-        response.status = 200
-        response.read.return_value = json.dumps(
-            {"healthy": True, "version": "1.18.32"}
-        ).encode("utf-8")
-        response.__enter__.return_value = response
-        password = "test-password"
+    def test_explicit_secret_required_before_start(self):
+        with mock.patch.dict(server_module.os.environ, {}, clear=True), \
+                mock.patch.object(server_module.os, "name", "posix"), \
+                mock.patch.object(server_module.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(RuntimeError, "OPENCODE_BRIDGE_PASSWORD"):
+                server_module.main()
+            start.assert_not_called()
 
-        with mock.patch.object(
-            server_module.urllib.request,
-            "urlopen",
-            return_value=response,
-        ) as urlopen:
-            self.assertTrue(server_module._opencode_server_healthy(password))
+    def test_loopback_service_and_headless_config(self):
+        self.assertEqual(server_module.SERVER_HOST, "127.0.0.1")
+        self.assertEqual(server_module.SERVER_PORT, "4098")
+        config = json.loads(server_module._bridge_inline_config('{"mcp":{"other":{"enabled":true}}}'))
+        self.assertFalse(config["mcp"]["playwright"]["enabled"])
+        self.assertTrue(config["mcp"]["other"]["enabled"])
+        with self.assertRaises(RuntimeError):
+            server_module._bridge_inline_config("[]")
 
-        request = urlopen.call_args.args[0]
-        expected = base64.b64encode(f"opencode:{password}".encode("utf-8")).decode(
-            "ascii"
-        )
-        self.assertEqual(request.get_header("Authorization"), f"Basic {expected}")
-
-    def test_health_probe_fails_closed(self) -> None:
-        response = mock.MagicMock()
-        response.status = 200
-        response.read.return_value = b'{"healthy":true}'
-        response.__enter__.return_value = response
-        with mock.patch.object(
-            server_module.urllib.request,
-            "urlopen",
-            return_value=response,
-        ):
-            self.assertFalse(server_module._opencode_server_healthy("test-password"))
-
-        with mock.patch.object(
-            server_module.urllib.request,
-            "urlopen",
-            side_effect=urllib.error.URLError("unavailable"),
-        ):
-            self.assertFalse(server_module._opencode_server_healthy("test-password"))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_auth_is_separate_and_invalid_health_fails_closed(self):
+        import opencode_bridge as bridge
+        with mock.patch.object(bridge, "EXTERNAL_NATIVE_PASSWORD", lambda: "native"), \
+                mock.patch.object(bridge, "_health", return_value={"healthy": True, "api_major": 2}) as probe:
+            self.assertTrue(server_module._opencode_server_healthy("reader"))
+            probe.assert_called_once_with("native", timeout=0.8)
+            probe.return_value = {"healthy": True}
+            self.assertFalse(server_module._opencode_server_healthy("reader"))
+            probe.side_effect = TimeoutError()
+            self.assertFalse(server_module._opencode_server_healthy("reader"))

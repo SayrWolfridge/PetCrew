@@ -658,12 +658,12 @@ mod tests {
         let db = dir.join("logs_2.sqlite");
         let connection = log_db(&db);
         let mut recorder = Recorder::open(db, None, None, dir.join("out")).unwrap();
-        let body = "Custom tool call output is missing for call id: call_SECRET_9981 thread_id=01A0A486-D5FD-7423-BC01-825B6B77072F extra=SECRET_PROMPT";
+        let body = "Custom tool call output is missing for call id: call_SECRET_9981 thread_id=01A00000-0000-7000-8000-C92C59D480FC extra=SECRET_PROMPT";
         connection.execute("INSERT INTO logs (ts,ts_nanos,level,target,feedback_log_body,process_uuid) VALUES (?1,0,'ERROR','codex_core::util',?2,'pid:42:test')", rusqlite::params![Utc::now().timestamp(), body]).unwrap();
         assert_eq!(recorder.scan().unwrap(), 1);
         let stored = fs::read_to_string(dir.join("out/codex-appserver.jsonl")).unwrap();
         assert!(stored.contains("turn_input_integrity_error"));
-        assert!(stored.contains("01a0a486-d5fd-7423-bc01-825b6b77072f"));
+        assert!(stored.contains("01a00000-0000-7000-8000-c92c59d480fc"));
         assert!(!stored.contains("call_SECRET_9981"));
         assert!(!stored.contains("SECRET_PROMPT"));
         drop(connection);

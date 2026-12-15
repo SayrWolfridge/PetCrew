@@ -4,6 +4,7 @@ export const PHASE_LABELS: Record<AgentPhase, string> = {
   queued: "В очереди",
   planning: "Планирует",
   working: "Работает",
+  idle: "Приостановлено",
   waiting_input: "Нужен ответ",
   waiting_approval: "Нужно разрешение",
   blocked: "Заблокирован",
@@ -40,7 +41,12 @@ export function selectUnreadSubagents(agents: DemoAgent[]): DemoAgent[] {
 }
 
 function isProtected(agent: DemoAgent): boolean {
-  return !isTerminal(agent) || Boolean(agent.unread);
+  return !isTerminal(agent) || Boolean(agent.unread) || hasInputAttention(agent);
+}
+
+export function hasInputAttention(agent: DemoAgent): boolean {
+  const count = agent.input_attention?.pending_count;
+  return Number.isInteger(count) && typeof count === "number" && count >= 1 && count <= 64;
 }
 
 function updatedAtMillis(agent: DemoAgent): number {
@@ -55,6 +61,7 @@ function startedAtMillis(agent: DemoAgent): number | null {
 
 function requiresAttention(agent: DemoAgent): boolean {
   return (
+    hasInputAttention(agent) ||
     agent.phase === "waiting_approval" ||
     agent.phase === "waiting_input" ||
     agent.phase === "blocked" ||
@@ -237,7 +244,7 @@ export function filterAgentsByTeamStatus(
   return agents.filter((agent) => {
     if (filter === "working") return agent.phase === "working" || agent.phase === "planning";
     if (filter === "waiting") {
-      return agent.phase === "waiting_input" || agent.phase === "waiting_approval";
+      return hasInputAttention(agent) || agent.phase === "waiting_input" || agent.phase === "waiting_approval";
     }
     if (filter === "done") return agent.phase === "completed";
     return agent.phase === "blocked" || (agent.phase === "failed" && agent.unread === true);
@@ -245,7 +252,7 @@ export function filterAgentsByTeamStatus(
 }
 
 export function teamMood(agents: DemoAgent[]): TeamMood {
-  if (agents.some((agent) => agent.phase === "waiting_input" || agent.phase === "waiting_approval")) {
+  if (agents.some((agent) => hasInputAttention(agent) || agent.phase === "waiting_input" || agent.phase === "waiting_approval")) {
     return "attention";
   }
   if (agents.some((agent) => agent.phase === "blocked" || (agent.phase === "failed" && agent.unread))) {
@@ -264,7 +271,7 @@ export function teamCounts(agents: DemoAgent[]) {
   return agents.reduce(
     (counts, agent) => {
       if (agent.phase === "working" || agent.phase === "planning") counts.working += 1;
-      if (agent.phase === "waiting_input" || agent.phase === "waiting_approval") counts.waiting += 1;
+      if (hasInputAttention(agent) || agent.phase === "waiting_input" || agent.phase === "waiting_approval") counts.waiting += 1;
       if (agent.phase === "completed") counts.done += 1;
       if (agent.phase === "blocked" || (agent.phase === "failed" && agent.unread)) counts.blocked += 1;
       return counts;

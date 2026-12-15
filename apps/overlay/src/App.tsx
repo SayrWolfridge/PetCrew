@@ -21,6 +21,7 @@ import {
   openCodexThread,
   openOpenCodeProject,
   recoverRelay,
+  recoverCodexAuth,
   restartCodexDesktop,
   resetHubMonitor,
   subscribeToHub,
@@ -56,6 +57,8 @@ import type {
 import { performPickup } from "./return-pickup";
 import { codexPressureGuidance, requestCodexRestart } from "./codex-restart";
 import { CodexRestartControl } from "./codex-restart-control";
+import { requestAuthRecovery, formatAuthRecovery, formatAuthRecoveryError } from "./codex-auth-recovery";
+import { relayErrorMessage } from "./relay-error";
 import {
   DEFAULT_PREFERENCES,
   getAppSettings,
@@ -69,6 +72,10 @@ import {
   restorableWindowRect,
 } from "./window-placement";
 import { scrollTargetFromWheel } from "./wheel-scroll";
+import AccountsPanel from "./AccountsPanel";
+import { BackgroundChecksPanel } from "./BackgroundChecksPanel";
+import ProjectsView from "./ProjectsView";
+import ProjectOverview from "./ProjectOverview";
 
 const ORIGINAL_TEAM = fixture as DemoAgent[];
 const TEAM_SIZES = [1, 3, 10] as const;
@@ -124,6 +131,7 @@ function hubErrorMessage(error: unknown): string {
 }
 
 export default function App() {
+  const [activeSection, setActiveSection] = useState<"team" | "accounts" | "checks">("team");
   const [fixtureTeam, setFixtureTeam] = useState<DemoAgent[]>(cloneTeam);
   const [teamSize, setTeamSize] = useState<(typeof TEAM_SIZES)[number]>(10);
   const [recentCompletedLimit, setRecentCompletedLimit] = useState(DEFAULT_PREFERENCES.recent_completed_limit);
@@ -144,6 +152,7 @@ export default function App() {
   const [codexRestarting, setCodexRestarting] = useState(false);
   const [codexInspecting, setCodexInspecting] = useState(false);
   const [codexCleaning, setCodexCleaning] = useState(false);
+  const [codexAuthRecovering, setCodexAuthRecovering] = useState(false);
   const [codexSuspectedThreadId, setCodexSuspectedThreadId] = useState<string | null>(null);
   const [clockNow, setClockNow] = useState(Date.now);
   const agentListRef = useRef<HTMLDivElement>(null);
@@ -354,30 +363,24 @@ export default function App() {
     if (!isTauri()) return;
 
     let disposed = false;
-    let unlisten: (() => void) | undefined;
     setHubStatus("connecting");
-
-    void (async () => {
-      const connection = await getHubConnection();
-      const snapshot = await getHubSnapshot(connection);
-      if (disposed) return;
-      setHubConnection(connection);
-      setHubSnapshot(snapshot);
-      setHubStatus("online");
-      unlisten = await subscribeToHub(connection, snapshot.revision, (nextSnapshot) => {
-        if (!disposed) setHubSnapshot(nextSnapshot);
-      });
-    })().catch((error: unknown) => {
-      console.error("Не удалось подключить интерфейс к local hub", error);
-      if (!disposed) {
-        setHubStatus("error");
-        setHubMessage("Local hub не запустился");
-      }
-    });
+    const unlisten = subscribeToHub(
+      (connection) => {
+        if (disposed) return;
+        setHubConnection(connection);
+        setHubMessage("");
+      },
+      (snapshot) => {
+        if (!disposed) setHubSnapshot(snapshot);
+      },
+      (status) => {
+        if (!disposed) setHubStatus(status);
+      },
+    );
 
     return () => {
       disposed = true;
-      unlisten?.();
+      unlisten();
     };
   }, []);
 
@@ -416,12 +419,12 @@ export default function App() {
       .catch((error: unknown) => {
         console.error("Не удалось восстановить PetCrew Relay", error);
         setRelayStatus("error");
-        setHubMessage(error instanceof Error ? error.message : "Не удалось восстановить PetCrew Relay");
+        setHubMessage(relayErrorMessage(error, "Не удалось восстановить PetCrew Relay"));
       });
   };
 
   const restartCodex = () => {
-    if (!isTauri() || codexRestarting) return;
+    if (!isTauri() || codexRestarting || codexInspecting || codexCleaning || codexAuthRecovering) return;
     let targetedPid: number | null = null;
     void requestCodexRestart(
       (message) => window.confirm(message),
@@ -446,8 +449,19 @@ export default function App() {
       .finally(() => setCodexRestarting(false));
   };
 
+  const startCodexAuthRecovery = () => {
+    if (!isTauri() || codexRestarting || codexInspecting || codexCleaning || codexAuthRecovering) return;
+    void requestAuthRecovery(message => window.confirm(message), recoverCodexAuth, () => {
+      setCodexAuthRecovering(true);
+      setHubMessage("Проверяю авторизацию и сохраняю снимок перед восстановлением…");
+    })
+      .then((result) => { if (result) setHubMessage(formatAuthRecovery(result)); })
+      .catch((error: unknown) => { console.error("Не удалось восстановить авторизацию Codex", error); setHubMessage(formatAuthRecoveryError(error)); })
+      .finally(() => setCodexAuthRecovering(false));
+  };
+
   const inspectCodex = () => {
-    if (!isTauri() || codexInspecting || codexRestarting || codexCleaning) return;
+    if (!isTauri() || codexInspecting || codexRestarting || codexCleaning || codexAuthRecovering) return;
     setCodexInspecting(true);
     setHubMessage("Проверяю текущую нагрузку Codex…");
     void inspectCodexPressure()
@@ -476,7 +490,7 @@ export default function App() {
   };
 
   const cleanupCodexOrphans = () => {
-    if (!isTauri() || codexCleaning || codexInspecting || codexRestarting) return;
+    if (!isTauri() || codexCleaning || codexInspecting || codexRestarting || codexAuthRecovering) return;
     setCodexCleaning(true);
     setHubMessage("Проверяю сиротские tool-серверы Codex…");
     void cleanupOrphanToolAppServers()
@@ -770,7 +784,16 @@ export default function App() {
         </div>
       </header>
 
-      <section className="overview">
+      <nav className="section-tabs" aria-label="Раздел Monitor">
+        <button type="button" aria-pressed={activeSection === "team"} className={activeSection === "team" ? "is-active" : ""} onClick={() => setActiveSection("team")}>Команда</button>
+        <button type="button" aria-pressed={activeSection === "accounts"} className={activeSection === "accounts" ? "is-active" : ""} onClick={() => setActiveSection("accounts")}>Аккаунты</button>
+        <button type="button" aria-pressed={activeSection === "checks"} className={activeSection === "checks" ? "is-active" : ""} onClick={() => setActiveSection("checks")}>Фоновые проверки</button>
+      </nav>
+
+      <AccountsPanel visible={activeSection === "accounts"} />
+      <BackgroundChecksPanel visible={activeSection === "checks"} />
+
+      <section className="overview" hidden={activeSection !== "team"}>
         <Pet mood={mood} />
         <div className="overview__content">
           <div className="summary">
@@ -794,6 +817,13 @@ export default function App() {
                 onClick={() => savePreferences({ ...preferencesRef.current, card_layout: "tiles" })}
               >
                 Плитки
+              </button>
+              <button
+                className={cardLayout === "projects" ? "is-active" : ""}
+                type="button"
+                onClick={() => savePreferences({ ...preferencesRef.current, card_layout: "projects" })}
+              >
+                Проекты
               </button>
             </div>
             <button
@@ -862,11 +892,13 @@ export default function App() {
                   busy={codexRestarting}
                   inspecting={codexInspecting}
                   cleaning={codexCleaning}
+                  authRecovering={codexAuthRecovering}
                   suspectedThreadId={codexSuspectedThreadId}
                   onInspect={inspectCodex}
                   onCleanup={cleanupCodexOrphans}
                   onOpenSuspected={openSuspectedCodexThread}
                   onRestart={restartCodex}
+                  onAuthRecovery={startCodexAuthRecovery}
                 />
               ) : null}
               {source === "hub" ? (
@@ -901,11 +933,11 @@ export default function App() {
               ) : null}
             </div>
           ) : null}
-          {source === "hub" && hubMessage ? <div className="hub-message" role="status">{hubMessage}</div> : null}
+          {source === "hub" && hubMessage ? <div className="hub-message" role="status" tabIndex={0} aria-label="Результат проверки или действия">{hubMessage}</div> : null}
         </div>
       </section>
 
-      <section className="team" aria-label="Агенты команды">
+      <section className="team" aria-label="Агенты команды" hidden={activeSection !== "team"}>
         <div className="team__header">
           <div>
             <span className="eyebrow">{source === "hub" ? "живой снимок" : "вся стая"}</span>
@@ -997,7 +1029,26 @@ export default function App() {
                   nowMillis={clockNow}
                 />
               ))
-              : filteredAgents.map((agent) => (
+              : cardLayout === "projects" ? (
+                <ProjectOverview
+                  agents={filteredAgents}
+                  hasActiveFilter={teamFilter !== null}
+                  density={density}
+                  nowMillis={clockNow}
+                  onAcknowledge={acknowledge}
+                  onOpen={openAgent}
+                  onPickup={pickupReturn}
+                >
+                  <ProjectsView
+                    agents={filteredAgents}
+                    density={density}
+                    onAcknowledge={acknowledge}
+                    onOpen={openAgent}
+                    onPickup={pickupReturn}
+                    nowMillis={clockNow}
+                  />
+                </ProjectOverview>
+              ) : filteredAgents.map((agent) => (
                 <AgentCard
                   key={agentDisclosureKey(agent)}
                   agent={agent}
@@ -1012,7 +1063,7 @@ export default function App() {
         )}
       </section>
 
-      <footer className="footer">
+      <footer className="footer" hidden={activeSection !== "team"}>
         <span>{source === "hub" ? `Ревизия: ${hubSnapshot.revision}` : `Тик симуляции: ${tick}`}</span>
         <span>{source === "hub" ? `127.0.0.1:${hubPort} · hooks + MCP` : "fixture · локально"}</span>
       </footer>
