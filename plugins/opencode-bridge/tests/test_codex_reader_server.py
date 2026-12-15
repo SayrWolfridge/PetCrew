@@ -213,6 +213,7 @@ class CodexReaderServerTests(unittest.TestCase):
              mock.patch.object(bridge_module, "CODEX_READER_URL", self.base_url), \
              mock.patch.object(bridge_module, "ensure_server", return_value={"healthy": True}), \
              mock.patch.object(self.server.pickup, "list_returns", return_value={"returns": []}) as pickup:
+            expected_workspace = str(Path(workspace).resolve())
             request = {
                 "jsonrpc": "2.0", "id": 5, "method": "tools/call",
                 "params": {"name": "codex_list_returns", "arguments": {
@@ -225,7 +226,7 @@ class CodexReaderServerTests(unittest.TestCase):
                 payload = json.loads(response.read().decode("utf-8"))
         self.assertFalse(payload["result"].get("isError", False))
         self.assertEqual(payload["result"]["structuredContent"], {"returns": []})
-        pickup.assert_called_once_with(source, workspace)
+        pickup.assert_called_once_with(source, expected_workspace)
 
 
 class MikaReaderRouteTests(unittest.TestCase):

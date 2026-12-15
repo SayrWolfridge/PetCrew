@@ -113,7 +113,7 @@ class CodexQueueReturnTests(unittest.TestCase):
         args = self.queue_args()
         self.assertEqual(args[0], self.exe)
         self.assertEqual(args[1], SOURCE)
-        self.assertEqual(args[3], str(self.root))
+        self.assertEqual(args[3], str(self.root.resolve()))
         prompt = args[2]
         self.assertIn("codex_read_return", prompt)
         self.assertIn("codex_accept_return", prompt)

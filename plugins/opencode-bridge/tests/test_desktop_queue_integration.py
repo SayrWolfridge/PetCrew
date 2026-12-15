@@ -134,7 +134,7 @@ class DesktopQueueIntegrationTests(unittest.TestCase):
             self.assertEqual(data["records"][0]["lifecycle"], "launching")
             self.assertEqual(data["records"][0]["delivery_transport"], "desktop_queue")
             self.assertEqual(source, SOURCE)
-            self.assertEqual(workspace, str(self.root))
+            self.assertEqual(workspace, str(self.root.resolve()))
             self.assertIn(COMPLETION, prompt)
             return desktop_queue.QueueEvidence(True, MESSAGE, 0, spawned=True)
         self.engine._queue_runner.side_effect = submit
