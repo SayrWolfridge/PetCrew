@@ -33,6 +33,11 @@ Monitor treats a listener as ready only when the HTTP status and the complete he
 match. A TCP connection, an arbitrary `HTTP/` response, an authentication error, malformed JSON,
 or a response from a different service is unhealthy.
 
+An existing registered OpenCode V2 service can be attached on its own
+loopback port. A registered service is not a legacy recovery target.
+If its command line includes the service flag on the legacy port, Monitor
+refuses forced recovery. Manage the service from its original application.
+
 Before stopping the scheduled task, Monitor captures the exact listener-owner identity in memory:
 PID, image name, executable path, command line, and process creation time. The Relay owner must be
 `pythonw.exe` running `opencode_external_server.py`; the OpenCode owner must be `opencode.exe`

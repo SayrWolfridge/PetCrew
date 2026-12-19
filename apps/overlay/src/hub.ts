@@ -57,8 +57,8 @@ export interface AgentEventEnvelope {
   payload: EventPayload;
 }
 
-export function getHubConnection() {
-  return invoke<HubConnection>("get_hub_connection");
+export function getHubConnection(retry = false) {
+  return invoke<HubConnection>("get_hub_connection", { retry });
 }
 
 function authorizedHeaders(connection: HubConnection) {
@@ -120,6 +120,8 @@ export function subscribeToHub(
   onConnection: (connection: HubConnection) => void,
   listener: (snapshot: HubSnapshot) => void,
   onStatus: (status: HubConnectionStatus) => void,
+  retryOwner = false,
+  onStartupIssue?: (code: string) => void,
 ) {
   const controller = new AbortController();
 
@@ -127,7 +129,7 @@ export function subscribeToHub(
     while (!controller.signal.aborted) {
       try {
         onStatus("connecting");
-        const connection = await getHubConnection();
+        const connection = await getHubConnection(retryOwner);
         const snapshot = await getHubSnapshot(connection, controller.signal);
         if (controller.signal.aborted) break;
 
@@ -174,6 +176,10 @@ export function subscribeToHub(
         }
       } catch (error) {
         if (controller.signal.aborted) break;
+        if (typeof error === "string" && error.startsWith("core_") && onStartupIssue) {
+          onStartupIssue(error);
+          return;
+        }
         console.error("Поток снимков PetCrew временно недоступен", error);
       }
       if (controller.signal.aborted) break;

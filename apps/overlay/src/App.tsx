@@ -147,6 +147,8 @@ export default function App() {
   const [hubSnapshot, setHubSnapshot] = useState<HubSnapshot>(EMPTY_HUB);
   const [hubConnection, setHubConnection] = useState<HubConnection | null>(null);
   const [hubStatus, setHubStatus] = useState<HubStatus>(isTauri() ? "connecting" : "unavailable");
+  const [hubRetry, setHubRetry] = useState(0);
+  const [startupIssue, setStartupIssue] = useState("");
   const [hubMessage, setHubMessage] = useState("");
   const [relayStatus, setRelayStatus] = useState<RelayStatus>("unknown");
   const [codexRestarting, setCodexRestarting] = useState(false);
@@ -363,6 +365,7 @@ export default function App() {
     if (!isTauri()) return;
 
     let disposed = false;
+    setStartupIssue("");
     setHubStatus("connecting");
     const unlisten = subscribeToHub(
       (connection) => {
@@ -376,13 +379,17 @@ export default function App() {
       (status) => {
         if (!disposed) setHubStatus(status);
       },
+      hubRetry > 0,
+      (code) => {
+        if (!disposed) setStartupIssue(code);
+      },
     );
 
     return () => {
       disposed = true;
       unlisten();
     };
-  }, []);
+  }, [hubRetry]);
 
   useEffect(() => {
     if (!running || source !== "fixture") return;
@@ -933,6 +940,14 @@ export default function App() {
               ) : null}
             </div>
           ) : null}
+          {source === "hub" && startupIssue && (
+            <div className="hub-message" role="status">
+              {startupIssue === "core_owner_not_ready" ? <>
+                PetCrew Core пока не ответил.{" "}
+                <button type="button" className="accounts-button" onClick={() => setHubRetry((n) => n + 1)}>Повторить подключение</button>
+              </> : "Не удалось запустить PetCrew Core. Проверьте доступ к локальным файлам и перезапустите Монитор."}
+            </div>
+          )}
           {source === "hub" && hubMessage ? <div className="hub-message" role="status" tabIndex={0} aria-label="Результат проверки или действия">{hubMessage}</div> : null}
         </div>
       </section>
@@ -945,7 +960,7 @@ export default function App() {
               {teamFilter !== null
                 ? `${filteredAgents.length} из ${visibleAgents.length}`
                 : visibleAgents.length === selectedTeam.length
-                ? `${visibleAgents.length} агентов`
+                ? `${visibleAgents.length} ${agentNoun(visibleAgents.length)}`
                 : `${visibleAgents.length} из ${selectedTeam.length}`}
             </h2>
           </div>
@@ -1076,4 +1091,13 @@ export default function App() {
       />
     </main>
   );
+}
+
+
+function agentNoun(count: number) {
+  switch (new Intl.PluralRules("ru").select(count)) {
+    case "one": return "агент";
+    case "few": return "агента";
+    default: return "агентов";
+  }
 }

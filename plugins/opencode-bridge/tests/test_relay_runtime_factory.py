@@ -19,7 +19,7 @@ class RuntimeFactoryTests(unittest.TestCase):
         reader = mock.Mock()
         anchor = object()
         with tempfile.TemporaryDirectory() as scratch, \
-             mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.dict(os.environ, {"XDG_STATE_HOME": scratch}, clear=False), \
              mock.patch.object(server, "_read_shared_password", return_value="fixture-secret"), \
              mock.patch.object(server, "_find_opencode", return_value="fixture-opencode"), \
              mock.patch.object(server, "_server_log_path", return_value=Path(scratch) / "log"), \

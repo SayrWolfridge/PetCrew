@@ -145,3 +145,24 @@
   .account-card__details { display: grid; gap: 3px; }
   .account-model { flex-basis: 100%; }
 }
+.team[hidden] { display: none; }
+
+/* Quotas must remain readable at every text-size setting. */
+.accounts-panel { --font-action: 20px; --font-small: 16px; --font-tiny: 14px; --account-value: 24px; line-height: 1.45; }
+.shell[data-text-size="large"] .accounts-panel { --font-action: 22px; --font-small: 18px; --font-tiny: 16px; --account-value: 26px; }
+.shell[data-text-size="extra_large"] .accounts-panel { --font-action: 24px; --font-small: 20px; --font-tiny: 18px; --account-value: 30px; }
+.accounts-panel__header { flex-wrap: wrap; align-items: flex-start; }
+.accounts-panel__header h2 { font-size: var(--font-action); }
+.accounts-panel .eyebrow { font-size: var(--font-tiny); letter-spacing: .04em; }
+.account-card { padding: 14px; gap: 12px; }
+.account-card__identity { gap: 4px; }
+.account-card__identity strong { white-space: normal; }
+.account-card__muted, .account-window__meta, .account-card__details, .accounts-footer { color: var(--secondary-text); }
+.account-window { padding: 10px 12px; gap: 8px; }
+.account-window__top { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.account-window__top span { min-width: 0; font-size: var(--account-value); line-height: 1.3; overflow-wrap: anywhere; }
+.account-window__meta { display: grid; justify-content: start; gap: 3px; }
+.accounts-button, .accounts-button--small { min-height: 42px; padding: 7px 10px; }
+.account-card__details { gap: 6px 12px; line-height: 1.45; }
+.account-window__meter { height: 6px; }
+.accounts-footer { text-align: left; }

@@ -28,9 +28,10 @@ npm run dev
 В браузере работают карточки из [тестового набора](tests/fixtures/demo-team.json).
 Для передачи реального поручения нужны отдельно настроенные Core, адаптеры и Bridge.
 
-![Earlier simulator preview with ten agents](docs/assets/simulator-preview.png)
+![Монитор PetCrew с задачами Codex и OpenCode на примере магазина](docs/assets/simulator-preview.png)
 
-*Earlier simulator layout. The current build also includes Accounts and Background checks.*
+*Монитор в режиме симуляции. На скриншоте три вымышленные задачи магазина.
+В стандартном наборе для локального запуска десять агентов.*
 
 ## What is implemented
 

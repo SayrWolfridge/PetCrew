@@ -303,3 +303,16 @@ Monitor and Core intentionally share one Rust crate while their executable
 entry points remain separate. Provider adapters remain outside that crate and
 communicate only through the versioned event contract. See
 `REPOSITORY_BOUNDARIES.md` for the public-source and local-operations split.
+
+## Monitor startup and Bridge attachment (December 2026)
+
+The Monitor discovers Core off the window thread. If the owner lock is held,
+it waits up to 2.5 seconds for a healthy local endpoint and retains the window
+on timeout. The optional boolean retry argument of get_hub_connection repeats
+discovery of that owner only. Existing snapshot and event contracts still apply.
+Startup diagnostics stay in the local application data directory.
+
+The Bridge can attach to an already registered OpenCode V2 service. It checks
+the local registration, live process, exact IPv4 loopback endpoint and health.
+The Reader keeps its own credential. Only the absence of a registration allows
+the original launch path. An attached service remains owned by its launcher.

@@ -178,6 +178,9 @@ mod project_overview;
 mod project_overview_watch;
 mod relay_control;
 mod settings;
+mod startup_core;
+#[cfg(feature = "desktop")]
+mod startup_diag;
 
 #[cfg(feature = "desktop")]
 struct RequestTraceState(std::sync::Mutex<Option<codex_request_trace::RequestTraceHandle>>);
@@ -223,11 +226,29 @@ pub async fn run_core(app_data: std::path::PathBuf) -> Result<(), Box<dyn std::e
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use startup_diag::Phase;
+    startup_diag::install();
+    startup_diag::phase(Phase::Builder);
     let app = tauri::Builder::default()
         .setup(|app| {
-            settings::setup(app)?;
-            accounts::setup(app)?;
-            hub::setup(app)?;
+            startup_diag::phase(Phase::Settings);
+            if settings::setup(app).is_err() {
+                startup_diag::managed_failure("settings_app_data", None);
+                app.handle().exit(1);
+                return Ok(());
+            }
+            startup_diag::phase(Phase::Accounts);
+            if accounts::setup(app).is_err() {
+                startup_diag::managed_failure("accounts_setup", None);
+                app.handle().exit(1);
+                return Ok(());
+            }
+            startup_diag::phase(Phase::HubSetup);
+            if hub::setup(app).is_err() {
+                startup_diag::managed_failure("core_app_data", None);
+                app.handle().exit(1);
+                return Ok(());
+            }
             project_overview_watch::setup(app);
             setup_request_trace(app);
             Ok(())
@@ -260,7 +281,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building PetCrew");
 
+    startup_diag::phase(Phase::WaitingForReady);
     app.run(|app_handle, event| match &event {
+        tauri::RunEvent::Ready => startup_diag::phase(Phase::Running),
         tauri::RunEvent::WindowEvent {
             label,
             event: tauri::WindowEvent::CloseRequested { .. },

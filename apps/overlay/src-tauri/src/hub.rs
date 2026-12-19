@@ -29,6 +29,15 @@ use tower_http::{cors::CorsLayer, timeout::TimeoutLayer};
 
 use crate::codex_black_box::BlackBoxHandle;
 use crate::core_ownership::{acquire_core_ownership, CoreOwnership};
+use crate::startup_core::{probe_http_health, StartupError};
+#[cfg(feature = "desktop")]
+use crate::{
+    startup_core::{choose_core, wait_for_owner, CoreStart},
+    startup_diag::{self, CorePhase},
+};
+use std::io;
+#[cfg(feature = "desktop")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "async_input_attention.rs"]
 mod async_input_attention;
@@ -5852,7 +5861,7 @@ fn valid_secret(token: &str) -> bool {
     token.len() == 64 && token.chars().all(|character| character.is_ascii_hexdigit())
 }
 
-fn runtime_is_healthy(descriptor: &RuntimeDescriptor) -> bool {
+fn runtime_is_healthy(descriptor: &RuntimeDescriptor, deadline: Instant) -> bool {
     if descriptor.protocol_version != PROTOCOL_VERSION {
         return false;
     }
@@ -5865,51 +5874,54 @@ fn runtime_is_healthy(descriptor: &RuntimeDescriptor) -> bool {
     let Some(port) = url.port() else {
         return false;
     };
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1))
-    else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    if stream
-        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut response = [0_u8; 64];
-    stream
-        .read(&mut response)
-        .map(|size| {
-            std::str::from_utf8(&response[..size])
-                .map(|text| text.starts_with("HTTP/1.1 200"))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false)
+    probe_http_health(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        deadline,
+    )
+    .unwrap_or(false)
 }
 
-fn existing_core_connection(app_data: &Path) -> Option<HubConnection> {
-    let descriptor: RuntimeDescriptor = fs::read(app_data.join("hub-runtime.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
-    if !runtime_is_healthy(&descriptor) {
-        return None;
-    }
+fn probe_existing_core(
+    app_data: &Path,
+    deadline: Instant,
+) -> Result<Option<HubConnection>, StartupError> {
+    let bytes = match fs::read(app_data.join("hub-runtime.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StartupError::Io("core_descriptor_read", error)),
+    };
+    let Ok(descriptor) = serde_json::from_slice::<RuntimeDescriptor>(&bytes) else {
+        return Ok(None);
+    };
     let expected_secret = app_data.join("hub-secret.txt");
-    if Path::new(&descriptor.secret_file) != expected_secret {
-        return None;
+    if Path::new(&descriptor.secret_file) != expected_secret
+        || !runtime_is_healthy(&descriptor, deadline)
+    {
+        return Ok(None);
     }
-    let token = fs::read_to_string(expected_secret).ok()?;
+    let token = match fs::read_to_string(expected_secret) {
+        Ok(token) => token,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StartupError::Io("core_secret_read", error)),
+    };
     let token = token.trim();
     if !valid_secret(token) {
-        return None;
+        return Err(StartupError::Io(
+            "core_secret_invalid",
+            io::Error::from(io::ErrorKind::InvalidData),
+        ));
     }
-    Some(HubConnection {
+    Ok(Some(HubConnection {
         endpoint: descriptor.endpoint,
         token: token.to_string(),
         protocol_version: descriptor.protocol_version,
-    })
+    }))
+}
+
+fn existing_core_connection(app_data: &Path) -> Option<HubConnection> {
+    probe_existing_core(app_data, Instant::now() + Duration::from_secs(1))
+        .ok()
+        .flatten()
 }
 
 fn refreshed_core_connection(app_data: Option<&Path>, fallback: &HubConnection) -> HubConnection {
@@ -6132,39 +6144,87 @@ pub async fn run_headless(app_data: PathBuf) -> Result<(), Box<dyn std::error::E
 }
 
 #[cfg(feature = "desktop")]
-pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let app_data = app.path().app_local_data_dir()?;
-    if let Some(connection) = existing_core_connection(&app_data) {
-        app.manage(HubRuntime {
-            connection,
-            store: None,
-            runtime_path: None,
-            registry_path: None,
-            codex_sources: None,
-            registry_cache: None,
-            emitter: None,
-            _codex_black_box: None,
-            _ownership: None,
-        });
-        return Ok(());
-    }
+#[derive(Clone)]
+pub struct HubStartup {
+    app_data: PathBuf,
+    state: Arc<tokio::sync::Mutex<HubStartupState>>,
+    closing: Arc<AtomicBool>,
+}
 
-    let emit_handle = app.handle().clone();
-    let desktop_emitter = Arc::new(move |snapshot: HubSnapshot| {
-        let _ = emit_handle.emit(SNAPSHOT_EVENT, snapshot);
+#[cfg(feature = "desktop")]
+enum HubStartupState {
+    Initial,
+    WaitingForOwner,
+    Failed(&'static str),
+    Ready,
+}
+
+#[cfg(feature = "desktop")]
+fn choose_hub(
+    app_data: &Path,
+    emitter: Option<SnapshotEmitter>,
+) -> Result<CoreStart<HubConnection, PreparedCore>, StartupError> {
+    choose_core(
+        |deadline| probe_existing_core(app_data, deadline),
+        || fs::create_dir_all(app_data).map_err(|error| StartupError::Io("core_app_data", error)),
+        || {
+            startup_diag::core_phase(CorePhase::Preparation);
+            prepare_core(app_data, emitter).map_err(|error| {
+                if error.to_string() == "petcrew_core_already_running" {
+                    return StartupError::OwnerBusy;
+                }
+                let cause = error
+                    .downcast::<io::Error>()
+                    .map(|inner| *inner)
+                    .unwrap_or_else(|_| io::Error::other("core preparation failed"));
+                StartupError::Io("core_preparation", cause)
+            })
+        },
+    )
+}
+
+#[cfg(feature = "desktop")]
+pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let startup = HubStartup {
+        app_data: app.path().app_local_data_dir()?,
+        state: Arc::new(tokio::sync::Mutex::new(HubStartupState::Initial)),
+        closing: Arc::new(AtomicBool::new(false)),
+    };
+    app.manage(startup.clone());
+    let handle = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = connect_desktop(&handle, &startup, false).await;
     });
-    let mut prepared = prepare_core(&app_data, Some(desktop_emitter))?;
-    let listener = prepared.listener;
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+fn prepare_desktop_runtime(
+    core: CoreStart<HubConnection, PreparedCore>,
+) -> Result<HubRuntime, StartupError> {
+    let mut prepared = match core {
+        CoreStart::External(connection) => {
+            return Ok(HubRuntime {
+                connection,
+                store: None,
+                runtime_path: None,
+                registry_path: None,
+                codex_sources: None,
+                registry_cache: None,
+                emitter: None,
+                _codex_black_box: None,
+                _ownership: None,
+            });
+        }
+        CoreStart::Owned(prepared) => prepared,
+    };
+    let listener = tokio::net::TcpListener::from_std(prepared.listener)
+        .map_err(|error| StartupError::Io("core_listener_register", error))?;
     let router = prepared.router;
 
     tauri::async_runtime::spawn(async move {
-        match tokio::net::TcpListener::from_std(listener) {
-            Ok(listener) => {
-                if let Err(error) = axum::serve(listener, router).await {
-                    eprintln!("PetCrew local hub stopped: {error}");
-                }
-            }
-            Err(error) => eprintln!("PetCrew local hub could not start: {error}"),
+        if axum::serve(listener, router).await.is_err() {
+            startup_diag::managed_failure("core_listener_stopped", None);
         }
     });
 
@@ -6177,7 +6237,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         prepared.core_poll_settings_path.clone(),
     ));
 
-    app.manage(HubRuntime {
+    Ok(HubRuntime {
         connection: prepared.connection,
         store: Some(prepared.store),
         runtime_path: Some(prepared.runtime_path),
@@ -6187,12 +6247,95 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         emitter: Some(prepared.emitter),
         _codex_black_box: prepared.codex_black_box.take(),
         _ownership: Some(prepared.ownership),
-    });
-    Ok(())
+    })
+}
+
+#[cfg(feature = "desktop")]
+async fn connect_desktop(
+    app: &AppHandle,
+    startup: &HubStartup,
+    retry: bool,
+) -> Result<HubConnection, String> {
+    let mut state = startup.state.lock().await;
+    if startup.closing.load(Ordering::Acquire) {
+        return Err("monitor_closing".into());
+    }
+    let follow_owner = match *state {
+        HubStartupState::Ready => {
+            return app
+                .try_state::<HubRuntime>()
+                .map(|runtime| {
+                    refreshed_core_connection(Some(&startup.app_data), &runtime.connection)
+                })
+                .ok_or_else(|| "core_startup_state".to_owned())
+        }
+        HubStartupState::Failed(code) => return Err(code.into()),
+        HubStartupState::WaitingForOwner if !retry => return Err("core_owner_not_ready".into()),
+        HubStartupState::WaitingForOwner => true,
+        HubStartupState::Initial => false,
+    };
+
+    let app_data = startup.app_data.clone();
+    let emit_handle = app.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        if !follow_owner {
+            startup_diag::core_phase(CorePhase::Discovery);
+            let emitter = Arc::new(move |snapshot: HubSnapshot| {
+                let _ = emit_handle.emit(SNAPSHOT_EVENT, snapshot);
+            });
+            match choose_hub(&app_data, Some(emitter)) {
+                Err(StartupError::OwnerBusy) => {}
+                outcome => return outcome,
+            }
+        }
+        startup_diag::core_phase(CorePhase::WaitingForOwner);
+        wait_for_owner(Duration::from_millis(2500), |deadline| {
+            probe_existing_core(&app_data, deadline)
+        })
+        .map(CoreStart::External)
+    })
+    .await;
+
+    if startup.closing.load(Ordering::Acquire) {
+        return Err("monitor_closing".into());
+    }
+    let result = match prepared {
+        Ok(result) => result.and_then(prepare_desktop_runtime),
+        Err(_) => Err(StartupError::Io(
+            "core_startup_worker",
+            io::Error::other("startup worker did not finish"),
+        )),
+    };
+    match result {
+        Ok(runtime) => {
+            let connection = runtime.connection.clone();
+            app.manage(runtime);
+            if startup.closing.load(Ordering::Acquire) {
+                cleanup(app);
+                return Err("monitor_closing".into());
+            }
+            *state = HubStartupState::Ready;
+            startup_diag::core_phase(CorePhase::Attached);
+            Ok(connection)
+        }
+        Err(error) => {
+            let code = error.code();
+            *state = if matches!(error, StartupError::OwnerNotReady) {
+                HubStartupState::WaitingForOwner
+            } else {
+                HubStartupState::Failed(code)
+            };
+            startup_diag::managed_failure(code, error.raw_os_error());
+            Err(code.into())
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]
 pub fn cleanup(app: &AppHandle) {
+    if let Some(startup) = app.try_state::<HubStartup>() {
+        startup.closing.store(true, Ordering::Release);
+    }
     if let Some(runtime) = app.try_state::<HubRuntime>() {
         if let Some(runtime_path) = &runtime.runtime_path {
             let _ = fs::remove_file(runtime_path);
@@ -6227,12 +6370,12 @@ pub fn resume(app: &AppHandle) {
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub fn get_hub_connection(
-    app: tauri::AppHandle,
-    state: TauriState<'_, HubRuntime>,
-) -> HubConnection {
-    let app_data = app.path().app_local_data_dir().ok();
-    refreshed_core_connection(app_data.as_deref(), &state.connection)
+pub async fn get_hub_connection(
+    app: AppHandle,
+    state: TauriState<'_, HubStartup>,
+    retry: Option<bool>,
+) -> Result<HubConnection, String> {
+    connect_desktop(&app, &state, retry.unwrap_or(false)).await
 }
 
 #[cfg(feature = "desktop")]

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import ctypes
+import urllib.parse
 import os
 from pathlib import Path
 
@@ -64,3 +66,68 @@ def registered_child_password(path: Path, process, port: str) -> str:
     if not isinstance(password, str) or not password or len(password) > 512:
         raise RuntimeError('OpenCode V2 registered child has no usable credential')
     return password
+
+
+class RegisteredProcess:
+    """Non-owning process reference: deliberately has no terminate method."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+
+    def poll(self):
+        if os.name != 'nt':
+            try:
+                os.kill(self.pid, 0)
+                return None
+            except OSError:
+                return 0
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel.CloseHandle.restype = ctypes.c_int
+        handle = kernel.OpenProcess(0x00100000, False, self.pid)
+        if not handle:
+            return 0
+        try:
+            return None if kernel.WaitForSingleObject(handle, 0) == 0x102 else 0
+        finally:
+            kernel.CloseHandle(handle)
+
+
+def registered_service_connection(environment: dict[str, str]):
+    """Read an existing official service without creating/replacing one.
+
+    Missing is the only owned-child fallback. An existing invalid record fails
+    closed so a live Desktop service can never be replaced by startup recovery.
+    The returned password resolver revalidates the live PID and port per use.
+    """
+    path = service_registration_path(environment)
+    try:
+        with path.open('rb') as stream:
+            raw = stream.read(8193)
+    except FileNotFoundError:
+        return None
+    try:
+        if len(raw) > 8192:
+            raise ValueError()
+        record = json.loads(raw)
+        if not isinstance(record, dict):
+            raise ValueError()
+        pid = record.get('pid')
+        url = record.get('url')
+        parsed = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        if (type(pid) is not int or pid <= 0 or parsed is None
+                or parsed.scheme != 'http' or parsed.hostname != '127.0.0.1'
+                or parsed.username or parsed.password or parsed.path
+                or parsed.query or parsed.fragment or not parsed.port
+                or url != f'http://127.0.0.1:{parsed.port}'):
+            raise ValueError()
+        process = RegisteredProcess(pid)
+        # Also rejects a dead/reused PID without a matching credential record.
+        registered_child_password(path, process, str(parsed.port))
+        return url, process, path, str(parsed.port)
+    except (ValueError, TypeError, RuntimeError):
+        raise RuntimeError('Existing OpenCode service registration is not usable') from None

@@ -4,6 +4,17 @@ All notable changes to PetCrew are recorded here. The project follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); release versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Source snapshot · 2026-12-19
+
+- Monitor 0.1.0 shows weekly quota resets, today's usage and manual readings.
+  Subscription values and Moscow timestamps use larger text.
+- The Monitor waits for a busy Core outside the window thread and offers
+  reconnection on timeout. A bounded startup diagnostic stays on the machine.
+- Bridge/Relay 0.1.1+codex.20261020175500 can attach to a running OpenCode V2
+  Desktop service. Invalid registrations block launch. Closing the Bridge leaves
+  the attached service running.
+- The README now shows the current simulator with three synthetic tasks.
+
 ## Source snapshot · 2026-12-15
 
 - Monitor 0.1.0 adds project summaries, outstanding input indicators, return

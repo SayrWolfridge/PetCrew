@@ -275,6 +275,7 @@ fn process_matches_role(identity: &ProcessIdentity, role: ProcessRole) -> bool {
         .is_some_and(|argument| argument.eq_ignore_ascii_case("serve"))
         && has_argument_pair(&arguments, "--hostname", "127.0.0.1")
         && has_argument_pair(&arguments, "--port", "4098")
+        && !arguments.iter().any(|arg| arg.starts_with("--service"))
 }
 
 fn role_for_port(port: u16) -> Option<ProcessRole> {
@@ -473,6 +474,9 @@ mod tests {
             creation_time: "2026-09-27T10:00:01.0000000Z".to_string(),
         };
         assert!(process_matches_role(&opencode, ProcessRole::OpenCode));
+        let mut attached = opencode.clone();
+        attached.command_line.push_str(" --service");
+        assert!(!process_matches_role(&attached, ProcessRole::OpenCode));
         let mut wrong_opencode = opencode.clone();
         wrong_opencode.command_line =
             r#""C:\Program Files\OpenCode\opencode.exe" serve --hostname 127.0.0.1 --port 5000"#

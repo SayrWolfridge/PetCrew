@@ -21,11 +21,15 @@ check which completed turn matches a notice.
 ## Runtime boundaries
 
 The service entry point is [opencode_external_server.py](scripts/opencode_external_server.py).
-It runs OpenCode on loopback port 4098 and the Reader on 4099. The plugin
+When OpenCode Desktop has registered a running V2 service, the Bridge uses
+that service on its current loopback port. A malformed record, a dead process
+or a failed health check blocks startup. The Bridge does not stop Desktop.
+Without a registration it starts its own server on loopback port 4098.
+The Reader remains on port 4099. The plugin
 manifest selects HTTP MCP at `http://127.0.0.1:4099/mcp`. The optional status
 reporter uses `/petcrew/mcp`. Both require the installation's
 `OPENCODE_BRIDGE_PASSWORD` through the bearer environment setting.
-The registered OpenCode V2 child uses its own credential.
+The registered OpenCode V2 service uses its own credential.
 
 Installing a plugin does not start the service. Review [activation and rollback](../../docs/INSTALLATION.md#bridge-and-relay)
 first. Source includes no scheduler registration, account credentials, private

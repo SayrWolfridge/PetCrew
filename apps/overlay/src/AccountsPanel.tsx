@@ -19,6 +19,7 @@ import {
   requestAccounts,
 } from "./accounts";
 import "./accounts.css";
+import WeeklyQuotaTrail from "./WeeklyQuotaTrail";
 
 type AccountsPanelProps = { visible: boolean };
 type Greeting = { text: string; accountId: string } | null;
@@ -255,6 +256,8 @@ export default function AccountsPanel({ visible }: AccountsPanelProps) {
       {sourceError ? <p className="accounts-notice accounts-notice--error" role="status">{sourceError}</p> : null}
       {actionError ? <p className="accounts-notice accounts-notice--error" role="alert">{actionError}</p> : null}
 
+      {snapshot?.accounts.length ? <WeeklyQuotaTrail accounts={snapshot.accounts} preview={preview} /> : null}
+
       <div className="accounts-xiaomi">
         <div><strong>Xiaomi MiMo</strong><span>Подключение сессии через отдельное окно входа</span></div>
         {!loginOpened ? (
@@ -298,14 +301,14 @@ export default function AccountsPanel({ visible }: AccountsPanelProps) {
                     <div className="account-window__top"><strong>{window.label}</strong><span>{remainingLabel(window)}</span></div>
                     <div className="account-window__meta">
                       {windowDuration(window.window_minutes) ? <span>Период · {windowDuration(window.window_minutes)}</span> : null}
-                      <span>Сброс · {formatMoscowDate(window.resets_at)}</span>
+                      <span>Сброс · {formatMoscowDate(window.resets_at)} МСК</span>
                     </div>
                     {typeof window.remaining_percent === "number" ? <div className="account-window__meter" role="img" aria-label={`${remainingLabel(window)} в окне ${window.label}`}><span style={{ width: `${Math.max(0, Math.min(100, window.remaining_percent))}%` }} /></div> : null}
                   </div>
                 )) : <p className="account-card__muted">Лимиты пока не получены</p>}
               </div>
               <div className="account-card__details">
-                {account.observed_at ? <span>Последнее чтение · {formatMoscowDate(account.observed_at)}</span> : null}
+                {account.observed_at ? <span>Проверено · {formatMoscowDate(account.observed_at)} МСК</span> : null}
                 {account.period_ends_at ? <span>Пакет до · {formatRecordDate(account.period_ends_at)}</span> : null}
                 {account.plan ? <span>План · {account.plan}</span> : null}
                 {sharedAccountNames.length ? <span>Общий источник · {sharedAccountNames.join(", ")}</span> : null}

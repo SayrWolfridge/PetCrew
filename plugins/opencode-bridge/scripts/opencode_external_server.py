@@ -10,7 +10,7 @@ from pathlib import Path
 
 from relay_runtime_factory import create_runtime_reader, create_native_anchor_reader
 from opencode_relay import run_relay_forever
-from opencode_launch import configure_launch, registered_child_password, service_registration_path, standalone_v2_path
+from opencode_launch import configure_launch, registered_child_password, service_registration_path, standalone_v2_path, registered_service_connection
 
 
 SERVER_HOST = "127.0.0.1"
@@ -97,18 +97,23 @@ def _opencode_server_healthy(password: str) -> bool:
 
 def main() -> int:
     password = _read_shared_password()
-    os.environ["OPENCODE_BRIDGE_EXTERNAL_URL"] = f"http://{SERVER_HOST}:{SERVER_PORT}"
+    existing = registered_service_connection(os.environ.copy())
+    os.environ["OPENCODE_BRIDGE_EXTERNAL_URL"] = existing[0] if existing else f"http://{SERVER_HOST}:{SERVER_PORT}"
     import opencode_bridge
 
     environment = os.environ.copy()
     environment["OPENCODE_CONFIG_CONTENT"] = _bridge_inline_config(
         environment.get("OPENCODE_CONFIG_CONTENT")
     )
-    command = configure_launch(_find_opencode(), SERVER_HOST, SERVER_PORT,
+    command = None if existing else configure_launch(_find_opencode(), SERVER_HOST, SERVER_PORT,
                                environment, password, register=True)
-    registered = "--service" in command
+    registered = command is not None and "--service" in command
     process = None
-    if registered:
+    if existing:
+        _, attached, registration, port = existing
+        opencode_bridge.EXTERNAL_NATIVE_PASSWORD = lambda: registered_child_password(registration, attached, port)
+        opencode_bridge.ensure_server()
+    elif registered:
         registration = service_registration_path(environment)
         opencode_bridge.EXTERNAL_NATIVE_PASSWORD = (
             lambda: registered_child_password(registration, process, SERVER_PORT)
@@ -133,6 +138,10 @@ def main() -> int:
     )
     relay_thread.start()
     try:
+        if existing:
+            while attached.poll() is None:
+                stop_event.wait(1.0)
+            return 1
         log_path = _server_log_path()
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8", buffering=1) as log_stream:
