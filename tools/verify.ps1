@@ -191,17 +191,10 @@ if ($PublicAudit) {
         git -c "safe.directory=$gitSafeDirectory" -C $repoRoot log --all --format='%H|%an|%ae|%cn|%ce'
     )
     $publicIdentityStatus = $LASTEXITCODE
-    # This one existing build-workflow commit used the project GitHub noreply address.
-    # Require the exact commit, author and committer. All new commits use the canonical identity.
-    $buildEmail = 'petcrew' + '@' + 'users.noreply.github.com'
-    $buildIdentityRow = "42f908fc72f97b58130e82d3049ef97e2b75c952|PetCrew|$buildEmail|PetCrew|$buildEmail"
     $publicIdentities = @(
         $publicIdentityRows |
             Where-Object { -not $pullRequestMergeCommit -or -not $_.StartsWith("$pullRequestMergeCommit|") } |
-            ForEach-Object {
-                if ($_ -ceq $buildIdentityRow) { $expectedPublicIdentity }
-                else { $_.Substring($_.IndexOf('|') + 1) }
-            } |
+            ForEach-Object { $_.Substring($_.IndexOf('|') + 1) } |
             Sort-Object -Unique
     )
     if ($publicIdentityStatus -ne 0 -or $publicIdentities.Count -ne 1 -or $publicIdentities[0] -ne $expectedPublicIdentity) {
