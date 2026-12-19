@@ -5,13 +5,15 @@ PetCrew объединяет работу агентов Codex и OpenCode в Wi
 ещё не просмотрены. [Bridge и Relay](plugins/opencode-bridge/) передают поручение
 и связывают результат с исходным чатом.
 
-**Пример.** Из чата Codex можно поручить агенту OpenCode проверку расчёта.
-Пока тот работает, в Мониторе виден его статус. Когда проверка закончится, Relay
-сохранит ссылку на точный результат. Для подключённого чата с настроенной
-очередью Desktop он отправит уведомление туда же. Если автоматическая доставка
-недоступна, результат можно забрать вручную.
+**[▶ Смотреть демо · 54 секунды](https://raw.githubusercontent.com/SayrWolfridge/PetCrew/main/docs/assets/petcrew-demo.mp4)**
 
-[Как попробовать на тестовых данных](#demo) · [Что изменилось в декабре](CHANGELOG.md) · [Руководство](docs/USER_GUIDE.md)
+Почему в ноябре заказов стало больше, а магазин заработал меньше?
+Из чата Codex отправляем в OpenCode задание сверить заказы и возвраты.
+В Мониторе видна работа обоих агентов. Ответ приходит в тот же чат Codex.
+
+[![Вопрос в Codex, две карточки в Мониторе и возврат результата через Relay](docs/assets/petcrew-demo.png)](https://raw.githubusercontent.com/SayrWolfridge/PetCrew/main/docs/assets/petcrew-demo.mp4)
+
+[Файл MP4 на GitHub](docs/assets/petcrew-demo.mp4) · [Как попробовать на тестовых данных](#demo) · [Что изменилось в декабре](CHANGELOG.md) · [Руководство](docs/USER_GUIDE.md)
 
 <a id="demo"></a>
 ## Демонстрация без подключения к агентам
@@ -27,6 +29,8 @@ npm run dev
 Откройте локальный адрес Vite. В разделе «Команда» выберите «ждут» и «готовы».
 В браузере работают карточки из [тестового набора](tests/fixtures/demo-team.json).
 Для передачи реального поручения нужны отдельно настроенные Core, адаптеры и Bridge.
+Relay сохраняет ссылку на результат. Если для исходного чата настроена очередь
+Desktop, Relay отправляет туда уведомление. Результат можно забрать и вручную.
 
 ![Монитор PetCrew с задачами Codex и OpenCode на примере магазина](docs/assets/simulator-preview.png)
 
@@ -146,10 +150,9 @@ configuration, register scheduled tasks, or start background services. See
 
 ## Status
 
-Public source snapshot of 15 December 2026. Monitor 0.1.0 is based on the
-3 December installation. Bridge/Relay 0.1.1+codex.20261020175500 includes
-the 15 December notice update. The manifest versions are unchanged upstream,
-so use the Git revision to identify this snapshot.
+[Public source snapshot of 19 December 2026](CHANGELOG.md) includes Monitor
+0.1.0 and Bridge/Relay 0.1.1+codex.20261020175500. Use the Git revision to
+identify the exact source because the manifest versions are unchanged.
 
 Service registration, private connectors, queue allowlists, account profiles,
 provider credentials, runtime data and binaries are outside this repository.
