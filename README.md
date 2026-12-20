@@ -5,13 +5,13 @@ PetCrew объединяет работу агентов Codex и OpenCode в Wi
 ещё не просмотрены. [Bridge и Relay](plugins/opencode-bridge/) передают поручение
 и связывают результат с исходным чатом.
 
-**[▶ Смотреть демо · 54 секунды](https://raw.githubusercontent.com/SayrWolfridge/PetCrew/main/docs/assets/petcrew-demo.mp4)**
+## Из Codex в OpenCode и обратно · видео, 54 секунды
 
 Почему в ноябре заказов стало больше, а магазин заработал меньше?
 Из чата Codex отправляем в OpenCode задание сверить заказы и возвраты.
 В Мониторе видна работа обоих агентов. Ответ приходит в тот же чат Codex.
 
-[![Вопрос в Codex, две карточки в Мониторе и возврат результата через Relay](docs/assets/petcrew-demo.png)](https://raw.githubusercontent.com/SayrWolfridge/PetCrew/main/docs/assets/petcrew-demo.mp4)
+https://github.com/user-attachments/assets/e78022ad-056b-45e3-9ea3-3c213e2abe85
 
 [Файл MP4 на GitHub](docs/assets/petcrew-demo.mp4) · [Как попробовать на тестовых данных](#demo) · [Что изменилось в декабре](CHANGELOG.md) · [Руководство](docs/USER_GUIDE.md)
 
